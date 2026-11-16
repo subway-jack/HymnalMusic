@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "entities": {
+    "song:29800": {
+      "tags": ["个人收藏"],
+      "custom.note": "示例文件不自动导入。复制后填写已确认的字段；封面可使用 cover_file 指向本地图片。"
+    }
+  }
+}

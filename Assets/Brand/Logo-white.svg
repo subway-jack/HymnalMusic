@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">诗歌本 · 展卷成歌</title>
+  <desc id="desc">展开的歌本，左页以三条旋律曲线表现歌谱，右页以留白形成音符。</desc>
+  <defs>
+    <mask id="page-details" maskUnits="userSpaceOnUse" x="200" y="280" width="624" height="470">
+      <rect x="200" y="280" width="624" height="470" fill="white"/>
+      <g fill="none" stroke="black" stroke-width="19" stroke-linecap="round">
+        <path d="M296 421 C344 426 392 444 440 474"/>
+        <path d="M296 479 C344 484 392 502 440 532"/>
+        <path d="M296 537 C344 542 392 560 440 590"/>
+      </g>
+      <ellipse cx="644" cy="557" rx="47" ry="32" transform="rotate(-20 644 557)" fill="black"/>
+      <rect x="674" y="414" width="26" height="144" rx="13" fill="black"/>
+    </mask>
+  </defs>
+  <g id="hymnal-mark" fill="#FFF9F0" mask="url(#page-details)">
+    <path d="M250 332 C326 320 404 340 490 396 L490 702 C408 652 329 633 250 642 Q234 644 234 628 L234 350 Q234 335 250 332 Z"/>
+    <path d="M534 396 C620 340 698 320 774 332 Q790 335 790 350 L790 628 Q790 644 774 642 C695 633 616 652 534 702 Z"/>
+  </g>
+</svg>

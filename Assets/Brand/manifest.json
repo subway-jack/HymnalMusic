@@ -1,0 +1,29 @@
+{
+  "icon_sizes" : [
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024
+  ],
+  "master" : "Logo.svg",
+  "method" : "editable vector artwork; AppKit SVG rasterization",
+  "name" : "展卷成歌",
+  "palette" : {
+    "accent" : "#EC304D",
+    "paper" : "#FFF9F0"
+  },
+  "sha256" : {
+    "AppIcon.icns" : "b340a375584163ab558426bc5fbdfbed32f19754e23a111d1ed51a5e776a3382",
+    "AppIcon.png" : "ac8d97cba1b206991bc225e3979101787540c6518ee334e75884911a039e68ff",
+    "AppIcon.svg" : "6bdfb0ebf140f32f170973452064d6589ce3b2b72f5995c8ebe900822f23b4ed",
+    "BrandMark.png" : "88e54ce3a5b07e5c7f237af3d28c6a173209a426fc6973d700bef763d9c35021",
+    "Logo-white.png" : "ed9a3e0f2a0be0e8267e9f42005bdd415b7acf1950d8b8ae068090607bba4b86",
+    "Logo-white.svg" : "b9b3aa6883a7c643fe84d3c82b73a9fcf8d1b6268fc115032d3a847ecbc82f35",
+    "Logo.png" : "b1c523664a0d7822a519c8acb64dc6c960d70ea99b41d97e19457815524b6477",
+    "Logo.svg" : "e2ed00ad8b78bc527cd2bc42461d763b94082b61d9951bf77d2c3e9ce0fb01b4",
+    "Preview.png" : "e3137d5d4ec15f6e492d4d583bf9d2001156088484a5ebd029fc1af2fc699c5d"
+  }
+}

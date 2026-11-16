@@ -1,0 +1,184 @@
+"""Recording identity, transfer validation, fallback and queue integration checks."""
+from datetime import datetime
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "Scripts"))
+import hymnal_service as service
+import hymnal_network as network
+import hymnal_batch as batch
+import hymnal_metadata as metadata
+
+
+class Response:
+    def __init__(self, body=b"ID3" + b"x" * 2045, status=200, content_type="audio/mpeg", length=None):
+        self.body, self.status_code = body, status
+        self.headers = {"content-type": content_type, "content-length": str(len(body) if length is None else length)}
+
+    def __enter__(self): return self
+    def __exit__(self, *_): pass
+    def iter_content(self, _): return iter([self.body])
+
+
+class ServiceSmoke(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="HymnalMusic-service-test-")
+        self.root = Path(self.temporary.name)
+        self.calls, self.options = [], []
+        self.responses = [Response()]
+        owner = self
+
+        class Session:
+            def __init__(self, **options): owner.options.append(options)
+            def __enter__(self): return self
+            def __exit__(self, *_): pass
+            def stream(self, method, url, **options):
+                owner.calls.append((url, options))
+                return owner.responses.pop(0)
+
+        self.mock = patch("curl_cffi.requests.Session", Session)
+        self.mock.start()
+        self.routes = patch.object(service, "discover", return_value=[])
+        self.routes.start()
+
+    def tearDown(self):
+        self.routes.stop()
+        self.mock.stop()
+        self.temporary.cleanup()
+
+    def fetch(self, **options):
+        return network.fetch(service.canonical_url(12696), self.root / "audio", self.root, 1_000_000, **options)
+
+    def test_canonical_identity_is_not_a_title(self):
+        self.assertEqual(service.recording_id(service.canonical_url(12696)), 12696)
+        for value in [0, -1, True, 2**31, "12696"]:
+            with self.assertRaises(ValueError): service.canonical_url(value)
+        self.assertNotEqual(service.canonical_url(12696), service.canonical_url(12697))
+
+    def test_original_score_uses_song_id_and_shared_verified_transfer(self):
+        url = service.image_url(29711)
+        self.assertEqual(service.resource_id(url), 29711)
+        self.assertNotEqual(url, service.canonical_url(29711))
+        with self.assertRaises(ValueError): service.recording_id(url)
+        for suffix in ["&id=2", "&timestamp=1&code=old", "#fragment"]:
+            with self.assertRaises(ValueError): network.allowed(url + suffix)
+        # The service labels some PNG bytes as image/jpeg: inspect the bytes.
+        self.responses = [Response(b"\x89PNG\r\n\x1a\n" + b"x" * 2040, content_type="image/jpeg")]
+        result = network.fetch(url, self.root / "score", self.root, 1_000_000)
+        self.assertEqual(result["url"], url)
+        self.assertEqual(result["image_id"], 29711)
+        self.assertTrue(result["verified_tls"])
+        self.assertIn("/download/image?id=29711&timestamp=", self.calls[0][0])
+
+    def test_invalid_or_truncated_score_is_not_cached(self):
+        for response in [Response(b"<html>error</html>", content_type="image/jpeg"),
+                         Response(b"\x89PNG\r\n\x1a\n" + b"x" * 2040, content_type="image/jpeg", length=4096)]:
+            self.responses = [response]
+            with self.assertRaises(ValueError):
+                network.fetch(service.image_url(29711), self.root / "score", self.root, 1_000_000)
+            self.assertFalse((self.root / "score").exists())
+            self.assertFalse((self.root / "score.partial").exists())
+
+    def test_canonical_rejects_expired_or_untrusted_urls(self):
+        for suffix in ["&timestamp=1&code=old", "&id=2", "#fragment", "&redirect=https://other.example"]:
+            with self.assertRaises(ValueError): service.recording_id(service.canonical_url(12696) + suffix)
+        for url in ["http://22.400400.icu:9003/api/download/music?id=1", "https://22.400400.icu:9003/api/download/music?id=0", "https://user@22.400400.icu:9003/api/download/music?id=1", "https://127.0.0.1/api/download/music?id=1"]:
+            with self.assertRaises(ValueError): network.allowed(url)
+
+    def test_web_protocol_fresh_parameters(self):
+        now = 1_798_000_000
+        stamp = now - int(datetime(2010, 1, 1).timestamp())
+        code = hashlib.md5(f"{stamp}12696".encode()).hexdigest()[12:16]
+        self.assertTrue(service.signed_url(service.CANONICAL_BASE, 12696, now).endswith(f"timestamp={stamp}&code={code}"))
+        self.assertEqual(service.client_headers(now)["timestamp"], str(now * 1000))
+        self.assertNotEqual(service.signed_url(service.CANONICAL_BASE, 12696, now), service.signed_url(service.CANONICAL_BASE, 12696, now + 1))
+
+    def test_verified_stream_keeps_canonical_identity(self):
+        updates = []
+        result = self.fetch(progress=lambda p, size, total, complete: updates.append((size, complete)), max_seconds=12)
+        self.assertTrue(result["verified_tls"])
+        self.assertEqual(result["recording_id"], 12696)
+        self.assertEqual(result["url"], service.canonical_url(12696))
+        self.assertNotIn("timestamp", result["url"])
+        self.assertIn("timestamp=", self.calls[0][0])
+        self.assertTrue(all(row["verify"] for row in self.options))
+        self.assertEqual(updates[0], (0, False))
+        self.assertEqual(updates[-1], (2048, True))
+        self.assertEqual((self.root / "audio").read_bytes(), b"ID3" + b"x" * 2045)
+
+    def test_budget_abort_does_not_try_another_route(self):
+        def budget(*_): raise batch.Deferred("audio_budget")
+        with self.assertRaises(batch.Deferred): self.fetch(progress=budget)
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse((self.root / "audio").exists())
+        self.assertFalse((self.root / "audio.partial").exists())
+
+    def test_html_and_json_never_publish_as_audio(self):
+        for response in [Response(b"<html>error</html>", content_type="text/html"), Response(b'{"code":0}' * 150), Response(status=404)]:
+            self.responses = [response]
+            with self.assertRaises(ValueError): self.fetch()
+            self.assertFalse((self.root / "audio").exists())
+
+    def test_truncated_audio_cannot_complete(self):
+        self.responses = [Response(length=4096)]
+        with self.assertRaises(ValueError): self.fetch()
+        self.assertFalse((self.root / "audio").exists())
+        self.assertFalse((self.root / "audio.partial").exists())
+
+    def test_backup_route_preserves_recording_id(self):
+        backup = "https://31.hxoihyia.xyz:9013/api"
+        self.responses = [Response(status=503), Response()]
+        with patch.object(service, "discover", return_value=[backup]): result = self.fetch()
+        self.assertEqual(result["origin"], backup)
+        self.assertEqual(result["url"], service.canonical_url(12696))
+        self.assertTrue(all("id=12696&" in row[0] for row in self.calls))
+
+    def test_control_routes_reject_http_and_unrelated_hosts(self):
+        self.assertTrue(service.allowed_base("https://11.hxoihyia.xyz:9013/api"))
+        for host in ["http://11.hxoihyia.xyz:9013/api", "https://127.0.0.1:9013/api", "https://11.hxoihyia.xyz.evil.example:9013/api", "https://31.hxoihyia.xyz:9013/other", "https://31.hxoihyia.xyz:9013/api?token=x"]:
+            self.assertFalse(service.allowed_base(host))
+
+    def test_batch_maps_exact_ids_and_missing_backing(self):
+        songs = [dict(id=1, book="赞美之泉", title="同名", vocal_id=12696, backing_id=0),
+                 dict(id=2, book="灵栖清泉", title="同名", vocal_id=51691, backing_id=51692),
+                 dict(id=3, book="灵栖清泉", title="无录音", vocal_id=0, backing_id=0)]
+        resources, problems = batch.resolve(songs, None, None, 1)
+        self.assertFalse(problems)
+        self.assertEqual(len(resources), 3)
+        self.assertNotIn("backing", resources[0])
+        self.assertEqual(resources[0]["vocal"], service.canonical_url(12696))
+        self.assertEqual(resources[1]["backing"], service.canonical_url(51692))
+        self.assertEqual(songs[2]["source_status"], "score_only")
+        self.assertEqual(resources[2]["score"], service.image_url(3))
+        self.assertNotIn("vocal", resources[2])
+        self.assertEqual(resources[0]["song_ids"], [1])
+        self.assertEqual(resources[1]["song_ids"], [2])
+
+    def test_lamb_metadata_collector_ignores_other_audio_provider(self):
+        def unrelated(_): raise AssertionError("Lamb collector crossed into another provider")
+        issues, reused = metadata.collect_lamb(dict(store=None, songs=[dict(id=1)],
+            resources=[dict(page="https://12180.net/", song_ids=[1])], fetch_html=unrelated))
+        self.assertEqual((issues, reused), ([], 0))
+
+    def test_packaged_bridge_does_not_modify_signed_resource_directory(self):
+        for name in ("hymnal_network.py", "hymnal_service.py"):
+            shutil.copyfile(ROOT / "Scripts" / name, self.root / name)
+        environment = dict(os.environ)
+        environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        subprocess.run([sys.executable, str(self.root / "hymnal_network.py"), "--help"], env=environment,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=15)
+        self.assertFalse((self.root / "__pycache__").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

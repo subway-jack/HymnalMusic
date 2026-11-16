@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "stages": ["audio", "scores", "metadata", "covers"],
+  "metadata": {
+    "sources": ["catalog", "lamb_official", "hymn_service", "manual"],
+    "cover_min_side": 128,
+    "cover_max_bytes": 10000000,
+    "cover_budget_mb": 32,
+    "cover_limit_mb": 128
+  }
+}

@@ -1,0 +1,41 @@
+# Local build products and development environments
+/build/
+/dist/
+/output/
+*.app/
+*.dSYM/
+/.venv*/
+/.vite/
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+.swiftpm/
+
+# Local experiments, downloaded models, and machine-specific reports
+/experiments/
+/docs/optimizations/
+/models/
+/PROGRESS.md
+/verification*.json
+/audio-compression-inventory.json
+
+# Imported libraries and regenerable application state
+/LibraryData/
+/AudioCache/
+/LocalAssets/
+/Automation/
+*.db
+*.db-*
+*.sqlite*
+
+# Machine metadata and credentials
+.DS_Store
+._*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
