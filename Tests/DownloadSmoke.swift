@@ -109,6 +109,15 @@ enum DownloadSmoke {
         let player = try AVAudioPlayer(contentsOf:compressed)
         precondition(abs(player.duration-299) < 0.15)
         let low = HymnDatabase.defaultRoot.appendingPathComponent("诗歌本/music/51/u51688.mp3")
+        let download = temporary.appendingPathComponent("download.tmp")
+        try FileManager.default.copyItem(at: low, to: download)
+        try AudioStorage.validateNative(download)
+        try Data("invalid".utf8).write(to: download)
+        do {
+            try AudioStorage.validateNative(download)
+            fatalError("native validation accepted invalid audio")
+        } catch { }
+        print("PASS: system audio decoder accepts a temporary MP3 download and rejects corrupt data")
         let compact = try await Task.detached { try AudioStorage.prepare(original,directory:temporary,quality:.compact) }.value
         let compactSize = try compact.resourceValues(forKeys: [.fileSizeKey]).fileSize!
         let compactPlayer = try AVAudioPlayer(contentsOf: compact)

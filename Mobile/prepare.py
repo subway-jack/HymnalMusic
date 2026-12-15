@@ -8,6 +8,7 @@ import csv
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 
@@ -66,7 +67,47 @@ def catalog_columns(records, details, scenes):
     return columns
 
 
-def export(library, out, neighbors):
+def mac_catalog(out, entries, books, initials, details, source_hash):
+    """Project the exported song identities into the native read-only schema."""
+    root = out / "Catalog"
+    (root / "db").mkdir(parents=True)
+    covers = root / "Metadata/Covers"
+    covers.mkdir(parents=True)
+    entities = {}
+    with sqlite3.connect(root / "db/booksV5.db") as db:
+        db.execute("PRAGMA user_version = 1")
+        db.execute("CREATE TABLE Book (id INTEGER PRIMARY KEY, name TEXT, bookcolor TEXT)")
+        db.executemany("INSERT INTO Book (id, name) VALUES (?, ?)", books.items())
+        db.execute("""CREATE TABLE Image (id INTEGER PRIMARY KEY, bookid INTEGER, no INTEGER,
+                   mt TEXT, n TEXT, gid INTEGER, bid INTEGER, firstletter TEXT, category TEXT)""")
+        db.executemany("""INSERT INTO Image (id, bookid, no, mt, n, gid, bid, firstletter)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ((s["id"], s["bookid"], s["number"], s["variant"], s["title"],
+                         audio_reference(s, "vocal", {}), audio_reference(s, "backing", {}),
+                         initials.get(s["id"])) for s in entries))
+        db.execute("CREATE INDEX by_book ON Image(bookid, no, mt)")
+        db.execute("CREATE INDEX by_initial ON Image(firstletter)")
+        db.execute("CREATE INDEX by_name ON Image(n)")
+    for song in entries:
+        sid = song["id"]
+        info = details.get(sid)
+        if not info and not song.get("official_page"):
+            continue
+        fields = dict(catalog_book=song["book"], catalog_number=song["number"])
+        entry = entities[f"song:{sid}"] = {"fields": fields}
+        if song.get("official_page"):
+            entry["provenance"] = {"title": {"provider": "lamb_official", "source": song["official_page"]}}
+        if info:
+            fields.update(album=info["album"], album_id=info["albumId"], tags=info["tags"], artists=info["artists"])
+            if info.get("cover"):
+                image = out / "Web" / info["cover"]
+                shutil.copyfile(image, covers / image.name)
+                entry["cover"] = {"filename": image.name, "sha256": sha256(image.read_bytes()).hexdigest()}
+    document = dict(schema_version=1, source="Mobile/prepare.py", catalog_sha256=source_hash, entities=entities)
+    (root / "Metadata/manifest.json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+
+def export(library, out, neighbors, include_mac=False):
     web = out / "Web"
     shutil.copytree(ROOT / "Mobile/Web", web, dirs_exist_ok=True)
     images = web / "covers"
@@ -159,6 +200,8 @@ def export(library, out, neighbors):
     data = ("window.library = " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ";\n").encode()
     (web / "library.js").write_bytes(data)
     report["catalog_sha256"] = sha256(data).hexdigest()
+    if include_mac:
+        mac_catalog(out, entries, books, initials, details, report["catalog_sha256"])
     (out / "coverage.json").write_text(json.dumps(report, indent=2) + "\n")
     print(report)
 
@@ -168,5 +211,6 @@ if __name__ == "__main__":
     parser.add_argument("--library", type=Path, default=DEFAULT_LIBRARY)
     parser.add_argument("--output", type=Path, default=ROOT / "output/Mobile")
     parser.add_argument("--neighbors", type=Path, default=ROOT / "output/Benchmarks/neighbors.json")
+    parser.add_argument("--mac-catalog", action="store_true", help="Export a native Catalog in a fresh output directory")
     args = parser.parse_args()
-    export(args.library, args.output, args.neighbors)
+    export(args.library, args.output, args.neighbors, args.mac_catalog)

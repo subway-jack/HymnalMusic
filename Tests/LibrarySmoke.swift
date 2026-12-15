@@ -19,6 +19,14 @@ enum LibrarySmoke {
         precondition(database.songs(search:"a%' OR 1=1 --").isEmpty)
         print("PASS: catalog, book filter, simplified/traditional search, numeric search, parameter binding")
 
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: empty) }
+        let fresh = try HymnDatabase(root: empty, fallback: HymnDatabase.defaultRoot)
+        precondition(fresh.books().count == books.count && fresh.songs(ids: [hymn.id]).first?.name == hymn.name)
+        precondition(fresh.audioCache.root.deletingLastPathComponent().path == empty.path)
+        precondition(fresh.recent().isEmpty && fresh.downloadedSongs().isEmpty)
+        print("PASS: bundled catalog keeps media, cache and personal state in a separate writable library")
+
         guard let score = database.scoreURL(hymn), let image = NSImage(contentsOf:score) else { fatalError("Score cannot be decoded") }
         precondition(image.size.width > 0 && image.size.height > 0)
         guard let audio = database.audioURL(hymn) else { fatalError("Audio cannot be resolved") }

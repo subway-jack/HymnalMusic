@@ -1264,17 +1264,19 @@ struct SettingsPage: View {
                     }
                     Toggle("临近曲末时预加载下一首", isOn: $store.preloadNext)
                         .disabled(!store.automaticDownloads)
-                    HStack {
-                        Text("新下载音质")
-                        Spacer()
-                        Picker("新下载音质", selection: $store.cacheQuality) {
-                            ForEach(CacheQuality.allCases, id: \.self) { quality in
-                                Text(quality.title).tag(quality)
-                            }
-                        }.labelsHidden().frame(width: 210)
+                    if AudioStorage.canTranscode {
+                        HStack {
+                            Text("新下载音质")
+                            Spacer()
+                            Picker("新下载音质", selection: $store.cacheQuality) {
+                                ForEach(CacheQuality.allCases, id: \.self) { quality in
+                                    Text(quality.title).tag(quality)
+                                }
+                            }.labelsHidden().frame(width: 210)
+                        }
+                        Text("AAC 为有损压缩，仅用于新下载的高码率录音。低码率音频或压缩后更大的文件会保留原版。")
+                            .font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
                     }
-                    Text("AAC 为有损压缩，仅用于新下载的高码率录音。低码率音频或压缩后更大的文件会保留原版。")
-                        .font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
                     if !store.downloader.status.isEmpty { Text(store.downloader.status).font(.system(size:12)).foregroundStyle(.secondary) }
                 }
                 Divider()

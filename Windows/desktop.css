@@ -1,0 +1,24 @@
+:root { font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+body { max-width: 1060px; }
+button:enabled:hover { background-color: var(--panel); }
+button:focus-visible { outline: 2px solid var(--rose); outline-offset: -2px; }
+.strip, .scenes { scrollbar-width: thin; }
+.playModes button:first-child:hover { background: #b41b3e; }
+.playModes button:nth-child(2):hover, .chip:hover, .actions button:hover { color: var(--rose); }
+dialog { margin: auto; border-radius: 16px; }
+@media (min-width: 760px) {
+  header, #finder { padding: 18px 34px 14px; }
+  h1 { max-width: calc(50% - 174px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { padding: 0 34px 30px; scrollbar-gutter: stable; }
+  footer { padding: 0 34px 5px; }
+  .scenes { justify-content: flex-start; gap: 22px; }
+  .scenes button { padding: 0 10px; }
+  .row { gap: 10px; }
+  .row .label { padding: 0 4px; }
+  nav { position: absolute; top: 18px; left: 50%; transform: translateX(-50%); }
+  nav button { min-width: 76px; min-height: 44px; }
+  nav button[aria-current=true] { background: var(--panel); }
+  #now { padding: 6px 0; }
+  #now button:not(.label) { min-width: 50px; }
+  footer:not(:has(#now:not([hidden]))) { border: 0; }
+}

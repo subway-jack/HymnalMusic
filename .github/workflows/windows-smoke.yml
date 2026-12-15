@@ -1,0 +1,52 @@
+name: Windows installer smoke
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+      sha256:
+        description: Expected installer SHA-256
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the release installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          DIGEST: ${{ inputs.sha256 }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v[0-9.]+$') { throw 'Invalid tag' }
+          gh release download $env:RELEASE_TAG --pattern 'HymnalMusic-Windows-*-x64-Setup.exe' --output setup.exe
+          if ($LASTEXITCODE -or (Get-FileHash setup.exe).Hash -ne $env:DIGEST) { throw 'Installer checksum mismatch' }
+      - name: Install, launch, play and uninstall
+        run: |
+          $app = "$env:LOCALAPPDATA\Programs\HymnalMusic"
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '诗歌本 Music.lnk'
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HymnalMusic'
+          $setup = Start-Process .\setup.exe -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -or !(Test-Path $shortcut) -or !(Test-Path $key)) { throw "Install failed $($setup.ExitCode)" }
+          $main = Start-Process "$app\HymnalMusic.exe" -PassThru
+          Start-Sleep 5
+          $main.Refresh()
+          if ($main.HasExited -or !$main.MainWindowHandle -or !$main.Responding) { throw 'Launch failed' }
+          if (!$main.CloseMainWindow() -or !$main.WaitForExit(10000)) { throw 'Quit failed' }
+          Write-Output 'PASS: setup, shortcut, registration, launch and quit'
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /platform:x64 "/out:$app\Smoke.exe" "/r:$app\HymnalMusic.exe" "/r:$app\Microsoft.Web.WebView2.Core.dll" "/r:$app\Microsoft.Web.WebView2.WinForms.dll" Tests\WindowsSmoke.cs
+          if ($LASTEXITCODE) { throw 'Could not build test harness' }
+          & "$app\Smoke.exe"
+          if ($LASTEXITCODE) { throw 'Playback smoke failed' }
+          Remove-Item "$app\Smoke.exe"
+          $uninstall = Start-Process "$app\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode -or (Test-Path $shortcut) -or (Test-Path $key) -or (Test-Path "$app\HymnalMusic.exe")) { throw 'Uninstall failed' }
+          Write-Output 'PASS: app and shortcuts uninstalled'

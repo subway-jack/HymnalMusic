@@ -187,6 +187,7 @@ enum CacheQuality: Int, CaseIterable {
 enum AudioStorage {
     static let ffmpeg = "/opt/homebrew/bin/ffmpeg"
     static let ffprobe = "/opt/homebrew/bin/ffprobe"
+    static let canTranscode = [ffmpeg, ffprobe].allSatisfy { FileManager.default.isExecutableFile(atPath: $0) }
     private static func run(_ executable:String,_ args:[String]) throws -> Data {
         let process = Process(); process.executableURL = URL(fileURLWithPath:executable); process.arguments = args
         let output = Pipe(); process.standardOutput = output; process.standardError = FileHandle.nullDevice
@@ -223,7 +224,7 @@ enum AudioStorage {
     }
 
     static func prepareStream(_ transfer: AudioTransfer?, directory: URL, quality: CacheQuality) async -> URL? {
-        guard let transfer, let state = transfer.snapshot(), state.total > 0,
+        guard canTranscode, let transfer, let state = transfer.snapshot(), state.total > 0,
               state.error == nil, !state.complete else { return nil }
         // A failed or interrupted local read falls back to validating the completed file.
         guard let result = try? prepare(state.url, directory: directory, quality: quality, streamBytes: state.total) else {
@@ -232,7 +233,29 @@ enum AudioStorage {
         return result == state.url ? transfer.file : result
     }
 
+    static func validateNative(_ source: URL) throws {
+        let file = try AVAudioFile(forReading: source)
+        let format = file.processingFormat
+        let length = file.length
+        guard Double(length) > format.sampleRate,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
+            throw AudioDownloadError.invalid
+        }
+        var frames: Int64 = 0
+        while frames < length {
+            try Task.checkCancellation()
+            let count = min(Int64(buffer.frameCapacity), length - frames)
+            try file.read(into: buffer, frameCount: AVAudioFrameCount(count))
+            guard buffer.frameLength > 0 else { throw AudioDownloadError.invalid }
+            frames += Int64(buffer.frameLength)
+        }
+    }
+
     static func prepare(_ source: URL, directory: URL, quality: CacheQuality, streamBytes: Int? = nil) throws -> URL {
+        guard canTranscode else {
+            try validateNative(source)
+            return source
+        }
         let original = try inspect(source)
         guard quality != .original, original.bitrate > Double(quality.rawValue * 1000 + 12_000) else {
             try validateAudio(source, duration: original.duration)
@@ -663,7 +686,7 @@ final class AudioDownloads: ObservableObject {
         let work = cache.root.appendingPathComponent(".work-" + UUID().uuidString)
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:work) }
-        let quality = quality
+        let quality = AudioStorage.canTranscode ? quality : .original
         async let candidate = AudioStorage.prepareStream(transfer, directory: work, quality: quality)
         if let transfer {
             do { try await waitForDownload(transfer) }

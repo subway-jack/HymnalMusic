@@ -85,6 +85,7 @@ final class HymnDatabase: @unchecked Sendable {
     static let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/HymnalMusic/LibraryData")
     let root: URL
+    private let catalogRoot: URL
     let audioCache: AudioCache
     let assets: LocalAssets
     private var catalog: OpaquePointer?
@@ -100,15 +101,26 @@ final class HymnDatabase: @unchecked Sendable {
     private(set) var audio: [Int: URL] = [:]
     private(set) var scores: [String: [Int: [URL]]] = [:]
 
-    init(root: URL = HymnDatabase.defaultRoot) throws {
+    convenience init(root: URL = HymnDatabase.defaultRoot) throws {
+        let bundled = root.standardizedFileURL.path == Self.defaultRoot.standardizedFileURL.path
+            ? Bundle.main.url(forResource: "Catalog", withExtension: nil) : nil
+        try self.init(root: root, fallback: bundled)
+    }
+
+    init(root: URL, fallback: URL?) throws {
         self.root = root
+        // Only the index and its artwork can live inside the signed application.
+        let imported = FileManager.default.fileExists(atPath: root.appendingPathComponent("db/booksV5.db").path)
+        catalogRoot = imported ? root : (fallback ?? root)
         self.audioCache = AudioCache(root:root.appendingPathComponent("AudioCache"))
         self.assets = LocalAssets(root:root.appendingPathComponent("LocalAssets"))
         do {
-            catalog = try Self.open(root.appendingPathComponent("db/booksV5.db"))
-            offline = try Self.open(root.appendingPathComponent("db/offline.db"))
-            personal = try? Self.open(root.appendingPathComponent("db/personal.db"))
-            if let data = try? Data(contentsOf:root.appendingPathComponent("Metadata/manifest.json")),
+            catalog = try Self.open(catalogRoot.appendingPathComponent("db/booksV5.db"))
+            if imported {
+                offline = try Self.open(root.appendingPathComponent("db/offline.db"))
+                personal = try? Self.open(root.appendingPathComponent("db/personal.db"))
+            }
+            if let data = try? Data(contentsOf:catalogRoot.appendingPathComponent("Metadata/manifest.json")),
                let document = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
                document["schema_version"] as? Int == 1,
                let entities = document["entities"] as? [String:[String:Any]] {
@@ -267,7 +279,7 @@ final class HymnDatabase: @unchecked Sendable {
             if let cover = info.cover, let name = cover["filename"] as? String,
                !name.isEmpty, (name as NSString).lastPathComponent == name,
                let hash = cover["sha256"] as? String {
-                let url = root.appendingPathComponent("Metadata/Covers").appendingPathComponent(name)
+                let url = catalogRoot.appendingPathComponent("Metadata/Covers").appendingPathComponent(name)
                 covers[song.id] = HymnCover(url: url, sha256: hash)
             }
             // A shared name or catalog category alone never establishes album membership.

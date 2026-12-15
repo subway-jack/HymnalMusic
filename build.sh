@@ -3,7 +3,7 @@ set -euo pipefail
 TASK_ROOT="${0:A:h}"
 # Desktop's file provider can attach FinderInfo after signing. Keep the signed
 # default artifact outside that managed directory; explicit output still works.
-APP_PATH="${HYMN_APP_OUTPUT:-$HOME/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.0.app}"
+APP_PATH="${HYMN_APP_OUTPUT:-$HOME/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.1.app}"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 swift "$TASK_ROOT/Scripts/build_brand.swift" "$TASK_ROOT"
 /bin/cp "$TASK_ROOT/Assets/Brand/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
@@ -12,6 +12,11 @@ swift "$TASK_ROOT/Scripts/build_brand.swift" "$TASK_ROOT"
 /bin/cp "$TASK_ROOT/Scripts/hymnal_network.py" "$APP_PATH/Contents/Resources/hymnal_network.py"
 /bin/cp "$TASK_ROOT/Scripts/hymnal_service.py" "$APP_PATH/Contents/Resources/hymnal_service.py"
 /bin/cp "$TASK_ROOT/Config/listening-scenes.json" "$APP_PATH/Contents/Resources/"
+if [[ -n "${HYMN_CATALOG_DIR:-}" ]]; then
+  [[ -f "$HYMN_CATALOG_DIR/db/booksV5.db" && -f "$HYMN_CATALOG_DIR/Metadata/manifest.json" ]]
+  [[ ! -e "$APP_PATH/Contents/Resources/Catalog" ]]
+  /bin/cp -R "$HYMN_CATALOG_DIR" "$APP_PATH/Contents/Resources/Catalog"
+fi
 if [[ -f "$TASK_ROOT/output/Benchmarks/neighbors.json" ]]; then
   /bin/cp "$TASK_ROOT/output/Benchmarks/neighbors.json" "$APP_PATH/Contents/Resources/neighbors.json"
 else
@@ -32,8 +37,8 @@ xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
 /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string 诗歌本 Music' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string HymnalMusic' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundlePackageType string APPL' "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.12.0' "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 121' "$APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.12.1' "$APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 122' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string AppIcon' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :LSMinimumSystemVersion string 14.0' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :NSHighResolutionCapable bool true' "$APP_PATH/Contents/Info.plist"
