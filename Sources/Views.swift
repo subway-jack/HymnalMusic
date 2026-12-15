@@ -1238,6 +1238,7 @@ struct PlayerBar: View {
 }
 
 struct SettingsPage: View {
+    @EnvironmentObject private var updates: AppUpdates
     @EnvironmentObject var store: LibraryStore
     @State private var cleanup: AudioCache.Cleanup?
     @State private var confirmingCleanup = false
@@ -1345,8 +1346,19 @@ struct SettingsPage: View {
                     Text("资料库以只读方式连接。新版收藏与浏览记录独立保存在本机。").font(.system(size:12)).foregroundStyle(.secondary)
                 }
                 Divider()
-                Text("诗歌本 · Music  \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                    .font(.system(size:12)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("诗歌本 Music  \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                            .font(.system(size: 16, weight: .semibold))
+                        Spacer()
+                        Link("GitHub", destination: URL(string: "https://github.com/subway-jack/HymnalMusic/releases/latest")!)
+                        Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
+                    }
+                    Toggle("自动检查更新", isOn: Binding(get: { updates.automatic }, set: updates.setAutomatic))
+                    if updates.automatic {
+                        Toggle("后台下载，退出时安装", isOn: Binding(get: { updates.downloads }, set: updates.setDownloads))
+                    }
+                }
             }.frame(maxWidth:680,alignment:.leading).padding(34).frame(maxWidth:.infinity,alignment:.leading)
         }
     }

@@ -49,6 +49,13 @@ def build(stage, export, destination):
     app.mkdir()
     web_files(export, app / "Web")
     package = stage / "WebView2.zip"
+    updater = stage / "WinSparkle.zip"
+    download("https://github.com/vslavik/winsparkle/releases/download/v0.9.4/WinSparkle-0.9.4.zip", updater,
+             "6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976")
+    with ZipFile(updater) as archive:
+        (app / "WinSparkle.dll").write_bytes(archive.read("WinSparkle-0.9.4/x64/Release/WinSparkle.dll"))
+        for name in ("COPYING", "COPYING.expat"):
+            (app / ("WinSparkle-" + name + ".txt")).write_bytes(archive.read("WinSparkle-0.9.4/" + name))
     download(SDK, package, "d035807b2aaba871e8c014759626f566e96934e6ce6f0587056ee81d5228c373")
     download(BOOTSTRAP, stage / "MicrosoftEdgeWebview2Setup.exe",
              "aa0d34bc63ae42c4f6164c2ee6ecfdf573004a2d073234ef23394a8d8ada2577")
@@ -63,7 +70,9 @@ def build(stage, export, destination):
                     "icon:auto-resize=256,128,64,48,32,16", "music.ico"], cwd=stage, check=True)
     subprocess.run(["mcs", "-sdk:4.8", "-target:winexe", "-platform:x64", "-optimize+", "-win32icon:music.ico",
                     "-out:App/HymnalMusic.exe", "-r:System.Windows.Forms", "-r:System.Drawing", "-r:System.Net.Http",
-                    "-r:System.Web.Extensions", *["-r:App/" + name for name in dlls], HERE / "Program.cs", HERE / "Media.cs"],
+                    "-r:System.Web.Extensions", *["-r:App/" + name for name in dlls],
+                    f"-resource:{ROOT / 'Config/updates-public-key.txt'},updates.key",
+                    HERE / "Program.cs", HERE / "Media.cs", HERE / "Updates.cs"],
                    cwd=stage, check=True)
     # Never recursively delete a destination that may contain user files.
     with (stage / "remove-files.nsh").open("w", encoding="utf-8") as script:

@@ -1,9 +1,30 @@
 import SwiftUI
 import AppKit
+import Sparkle
+
+@MainActor
+final class AppUpdates: ObservableObject {
+    private let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    @Published private(set) var canCheck = false
+    @Published private(set) var automatic = false
+    @Published private(set) var downloads = false
+
+    init() {
+        let updater = controller.updater
+        updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
+        updater.publisher(for: \.automaticallyChecksForUpdates).assign(to: &$automatic)
+        updater.publisher(for: \.automaticallyDownloadsUpdates).assign(to: &$downloads)
+    }
+
+    func check() { controller.checkForUpdates(nil) }
+    func setAutomatic(_ enabled: Bool) { controller.updater.automaticallyChecksForUpdates = enabled }
+    func setDownloads(_ enabled: Bool) { controller.updater.automaticallyDownloadsUpdates = enabled }
+}
 
 @main
 struct HymnalMusicApp: App {
     @StateObject private var store = LibraryStore()
+    @StateObject private var updates = AppUpdates()
     init() {
         if let icon=Bundle.main.url(forResource:"AppIcon",withExtension:"icns"),let image=NSImage(contentsOf:icon) {
             NSApplication.shared.applicationIconImage=image
@@ -11,13 +32,16 @@ struct HymnalMusicApp: App {
     }
     var body: some Scene {
         WindowGroup("诗歌本 · Music") {
-            RootView(player:store.player).environmentObject(store)
+            RootView(player:store.player).environmentObject(store).environmentObject(updates)
                 .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in store.alignment.cancel(); store.player.stop() }
         }
         .defaultSize(width:1280,height:900)
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing:.newItem) {}
+            CommandGroup(after: .appInfo) {
+                Button("检查更新…", action: updates.check).disabled(!updates.canCheck)
+            }
             CommandMenu("播放") {
                 Button("随便听听") { store.playQuickMix() }
                     .keyboardShortcut(.return, modifiers: .command)

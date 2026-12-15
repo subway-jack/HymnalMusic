@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.WinForms;
@@ -7,9 +8,20 @@ using Microsoft.Web.WebView2.WinForms;
 // Compile against the installed assembly and drive its own WebView in a fresh profile.
 class WindowsSmoke
 {
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void NoUpdate();
+    [DllImport("WinSparkle.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void win_sparkle_set_did_not_find_update_callback(NoUpdate callback);
+    [DllImport("WinSparkle.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void win_sparkle_check_update_without_ui();
+    private static readonly TaskCompletionSource<bool> Current = new TaskCompletionSource<bool>();
+    private static readonly NoUpdate OnCurrent = () => Current.TrySetResult(true);
+
     [STAThread]
-    static int Main()
+    static int Main(string[] args)
     {
+        bool latest = Array.IndexOf(args, "--latest") >= 0;
+        if (latest) win_sparkle_set_did_not_find_update_callback(OnCurrent);
         var profile = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
         var folder = Directory.CreateDirectory(Path.Combine(profile, "Recordings"));
         // 500 silent MPEG-1 Layer III frames at 44.1 kHz for one catalog
@@ -24,12 +36,17 @@ class WindowsSmoke
         int result = 1;
         Application.EnableVisualStyles();
         var window = new MusicWindow(profile);
-        window.Shown += async (sender, args) => {
+        window.Shown += async (sender, eventArgs) => {
             var view = (WebView2)window.Controls[0];
             try
             {
                 await Until(view, "document.querySelector('[data-action=quick]') !== null && catalog.ids.length > 0");
                 Console.WriteLine("Catalog: " + await view.ExecuteScriptAsync("[Object.keys(books).length, catalog.ids.length]"));
+                await Until(view, "platformInfo?.platform === 'Windows' && platformInfo.available");
+                await view.ExecuteScriptAsync("$('about').click()");
+                await Until(view, "$('updates').open && !$('check').disabled && $('automatic').checked");
+                await view.ExecuteScriptAsync("document.querySelector('[data-action=dismissUpdates]').click()");
+                Console.WriteLine("PASS: WinSparkle accepted the key, automatic checks enabled, manual update action available");
                 await view.ExecuteScriptAsync("document.querySelector('[data-action=search]').click();" +
                     "$('query').value='ylmz'; $('query').dispatchEvent(new Event('input'))");
                 await Until(view, "document.querySelector('#main').textContent.includes('一粒麦子')");
@@ -39,6 +56,13 @@ class WindowsSmoke
                 await view.ExecuteScriptAsync("document.querySelector('#toggle').click()");
                 await Until(view, "!active.playing && !active.error");
                 Console.WriteLine("PASS: native recording cache, playback, progress and pause");
+                if (latest)
+                {
+                    win_sparkle_check_update_without_ui();
+                    if (await Task.WhenAny(Current.Task, Task.Delay(30000)) != Current.Task)
+                        throw new Exception("WinSparkle did not confirm the latest GitHub version");
+                    Console.WriteLine("PASS: WinSparkle read the live GitHub feed and confirmed this build is current");
+                }
                 result = 0;
             }
             catch (Exception e)

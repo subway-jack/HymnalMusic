@@ -10,7 +10,7 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 [assembly: AssemblyTitle("诗歌本 Music")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
 
 internal static class Program
 {
@@ -40,6 +40,7 @@ public sealed class MusicWindow : Form
     private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 15000000 };
     private CancellationTokenSource audioRequest, scoreRequest;
     private Media media;
+    private Updates updates;
 
     public MusicWindow(string data)
     {
@@ -53,6 +54,7 @@ public sealed class MusicWindow : Form
         FormClosed += (sender, args) => {
             audioRequest?.Cancel();
             scoreRequest?.Cancel();
+            updates?.Dispose();
         };
         Shown += async (sender, args) => {
             try
@@ -73,6 +75,8 @@ public sealed class MusicWindow : Form
                 core.SetVirtualHostNameToFolderMapping("recordings.example", folder,
                     CoreWebView2HostResourceAccessKind.DenyCors);
                 core.WebMessageReceived += OnRequest;
+                try { updates = new Updates(this); }
+                catch (Exception error) { System.Diagnostics.Trace.WriteLine(error.Message); }
                 core.Navigate(Home);
             }
             catch (Exception error)
@@ -90,12 +94,31 @@ public sealed class MusicWindow : Form
         public int id { get; set; }
         public int serial { get; set; }
         public bool refresh { get; set; }
+        public bool enabled { get; set; }
     }
 
     private async void OnRequest(object sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         if (args.Source != Home) return;
         var request = json.Deserialize<Request>(args.WebMessageAsJson);
+        switch (request.type)
+        {
+            case "ready":
+                view.CoreWebView2.PostWebMessageAsJson(json.Serialize(new {
+                    type = "platform", platform = "Windows", version = Updates.Version,
+                    enabled = updates?.Automatic ?? false, available = updates != null
+                }));
+                return;
+            case "automatic":
+                if (updates != null) updates.Automatic = request.enabled;
+                return;
+            case "checkUpdates":
+                updates?.Check();
+                return;
+            case "releases":
+                System.Diagnostics.Process.Start("https://github.com/subway-jack/HymnalMusic/releases/latest");
+                return;
+        }
         bool score = request.type == "score";
         if (!score && request.type != "audio") return;
         var previous = score ? scoreRequest : audioRequest;

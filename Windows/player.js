@@ -99,7 +99,7 @@
     }
 
     host.addEventListener("message", ({data}) => {
-        if (data.type === "score") return window.receive(data);
+        if (data.type === "score" || data.type === "platform") return window.receive(data);
         if (!pending || pending.serial !== data.serial) return;
         const {ahead, src} = pending;
         pending = null;
@@ -139,7 +139,15 @@
                 break;
             }
             case "endRadio": station = ""; report(); break;
-            case "ready": report(); break;
+            case "ready":
+                host.postMessage(event);
+                report();
+                break;
+            case "checkUpdates":
+            case "automatic":
+            case "releases":
+                host.postMessage(event);
+                break;
         }
     }
 

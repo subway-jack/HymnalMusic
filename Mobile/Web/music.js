@@ -529,6 +529,77 @@ function recordTransition(state) {
 }
 
 const headings = {home:"现在聆听", books:"歌本", favorites:"喜爱的诗歌", queue:"待播列表", search:"搜索", pairs:"我的常用版本"};
+
+let platformInfo, checking = false;
+
+function newerVersion(candidate, current) {
+    const valid = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+    if (!valid.test(candidate) || !valid.test(current)) return false;
+    const installed = current.split(".").map(Number);
+    const next = candidate.split(".").map(Number);
+    const diff = next.findIndex((value, i) => value !== installed[i]);
+    return diff !== -1 && next[diff] > installed[diff];
+}
+
+function showUpdate(version) {
+    const newer = newerVersion(version, platformInfo.version);
+    $("about").classList.toggle("newVersion", newer);
+    $("about").setAttribute("aria-label", newer ? "发现新版本 " + version : "版本与更新");
+    $("upgrade").hidden = !newer;
+    $("check").hidden = newer;
+    $("upgrade").textContent = platformInfo.platform === "iOS" ? "下载 Xcode 工程" : "下载 APK";
+    $("updateStatus").textContent = newer ? "有新版本 " + version : "已是最新版本";
+}
+
+function checkUpdates(manual) {
+    if (!platformInfo || checking) return;
+    if (platformInfo.platform === "Windows") {
+        if (manual) {
+            $("updates").close();
+            send({type:"checkUpdates"});
+        }
+        return;
+    }
+    if (!manual) {
+        if (!$("automatic").checked || document.hidden) return;
+        try {
+            const last = JSON.parse(localStorage.getItem("lastUpdateCheck"));
+            const age = Date.now() - last?.time;
+            if (age >= 0 && age < 86400000 && last.checked === platformInfo.version) {
+                if (newerVersion(last.latest, platformInfo.version)) showUpdate(last.latest);
+                return;
+            }
+        } catch { /* A fresh check can replace an unreadable saved result. */ }
+    }
+    checking = true;
+    $("check").disabled = true;
+    $("updateStatus").textContent = "正在检查…";
+    send({type:"checkUpdates"});
+}
+
+function configureUpdates(info) {
+    platformInfo = info;
+    $("about").hidden = false;
+    $("build").textContent = "诗歌本 Music · " + info.platform + " " + info.version;
+    if (info.platform === "Windows") {
+        $("automatic").checked = info.enabled;
+        $("check").disabled = $("automatic").disabled = !info.available;
+        if (!info.available) $("updateStatus").textContent = "更新组件不可用，请从 GitHub 下载。";
+    } else {
+        $("automatic").checked = true;
+        try { $("automatic").checked = localStorage.getItem("automaticUpdates") !== "off"; } catch {}
+        checkUpdates(false);
+    }
+}
+
+$("automatic").onchange = () => {
+    const enabled = $("automatic").checked;
+    if (platformInfo.platform === "Windows") return send({type:"automatic", enabled});
+    try { localStorage.setItem("automaticUpdates", enabled ? "on" : "off"); }
+    catch { showToast("未能保存更新偏好"); }
+    if (enabled) checkUpdates(false);
+};
+document.addEventListener("visibilitychange", () => checkUpdates(false));
 document.addEventListener("click", event => {
     const button = event.target.closest("[data-action]");
     if (!button) return;
@@ -540,6 +611,11 @@ document.addEventListener("click", event => {
         return;
     }
     switch (action) {
+        case "about": $("updates").showModal(); break;
+        case "dismissUpdates": $("updates").close(); break;
+        case "checkUpdates": checkUpdates(true); break;
+        case "releases": send({type:"releases"}); break;
+        case "upgrade": send({type:"upgrade"}); break;
         case "cancel": $("query").value = ""; openPage("home", headings.home); break;
         case "book": openPage(action, books[id], id); break;
         case "topic": openPage(action, tags[id][0], id); break;
@@ -613,7 +689,8 @@ $("sheet").onclose = () => {
     $("body").replaceChildren();
 };
 window.goBack = () => {
-    if ($("sheet").open) {
+    if ($("updates").open) $("updates").close();
+    else if ($("sheet").open) {
         if (scoreId) versions(versionId);
         else $("sheet").close();
     } else if (screen !== "home") openPage("home", headings.home);
@@ -622,6 +699,22 @@ window.goBack = () => {
 };
 
 window.receive = state => {
+    if (state.type === "platform") return configureUpdates(state);
+    if (state.type === "update" && platformInfo) {
+        checking = false;
+        $("check").disabled = false;
+        if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(state.latest)) {
+            $("updateStatus").textContent = "暂时无法检查更新，请稍后再试。";
+            return;
+        }
+        showUpdate(state.latest);
+        try {
+            localStorage.setItem("lastUpdateCheck", JSON.stringify({
+                latest:state.latest, checked:platformInfo.version, time:Date.now()
+            }));
+        } catch {}
+        return;
+    }
     if (state.type === "score") {
         if (scoreId !== state.id || !$("sheet").open) return;
         if (!state.data) { $("body").innerHTML = "<p>暂时无法取谱，请返回后重试或选择其他歌谱。</p>"; return; }

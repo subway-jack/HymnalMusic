@@ -12,7 +12,10 @@
 <body>
   <header>
     <h1 id="title">现在聆听</h1>
-    <button data-action="search" aria-label="搜索"><span class="searchIcon"></span></button>
+    <div class="headerActions">
+      <button data-action="search" aria-label="搜索"><span class="searchIcon"></span></button>
+      <button id="about" data-action="about" aria-label="版本与更新" title="版本与更新" hidden>•••</button>
+    </div>
   </header>
   <section id="finder" hidden>
     <input type="search" placeholder="歌名、首字母、歌本、主题或编号" id="query">
@@ -45,6 +48,20 @@
     <button id="listening" data-action="toggle" hidden></button>
     <button id="savePair" data-action="savePair" hidden>记住搭配</button>
     <div id="body"></div>
+  </dialog>
+  <dialog id="updates">
+    <div class="sheetHeader">
+      <strong>版本与更新</strong>
+      <button data-action="dismissUpdates">关闭</button>
+    </div>
+    <p id="build"></p>
+    <label><input id="automatic" type="checkbox"> 自动检查更新</label>
+    <p id="updateStatus" role="status"></p>
+    <div class="actions">
+      <button data-action="releases">GitHub</button>
+      <button id="check" data-action="checkUpdates">检查更新</button>
+      <button id="upgrade" data-action="upgrade" hidden></button>
+    </div>
   </dialog>
   <div id="toast" role="status" hidden></div>
 </body>

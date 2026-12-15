@@ -6,14 +6,15 @@ Unicode true
 !define EDGE "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Name "${NAME}"
-OutFile "HymnalMusic-Windows-0.1.0-x64-Setup.exe"
+!define VERSION "0.1.1"
+OutFile "HymnalMusic-Windows-${VERSION}-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\HymnalMusic"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-VIProductVersion "0.1.0.0"
+VIProductVersion "${VERSION}.0"
 VIAddVersionKey "FileDescription" "${NAME} 安装程序"
 VIAddVersionKey "ProductName" "${NAME}"
-VIAddVersionKey "FileVersion" "0.1.0"
+VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "HymnalMusic contributors"
 !define MUI_ICON "music.ico"
 !define MUI_UNICON "music.ico"
@@ -25,12 +26,21 @@ VIAddVersionKey "LegalCopyright" "HymnalMusic contributors"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 !macro CheckRunning
-  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\HymnalMusic") p .r0'
-  ${If} $0 P<> 0
+  ; WinSparkle starts Setup just before requesting a graceful exit.
+  StrCpy $1 40
+  ${Do}
+    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\HymnalMusic") p .r0'
+    ${If} $0 P= 0
+      ${Break}
+    ${EndIf}
     System::Call 'kernel32::CloseHandle(p r0)'
-    MessageBox MB_ICONEXCLAMATION|MB_OK "请先退出诗歌本 Music，然后重试。" /SD IDOK
-    Abort
-  ${EndIf}
+    IntOp $1 $1 - 1
+    ${If} $1 == 0
+      MessageBox MB_ICONEXCLAMATION|MB_OK "请先退出诗歌本 Music，然后重试。" /SD IDOK
+      Abort
+    ${EndIf}
+    Sleep 200
+  ${Loop}
 !macroend
 
 Function .onInit
@@ -79,7 +89,7 @@ Section
   CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\HymnalMusic.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "${NAME}"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\HymnalMusic.exe"
-  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "0.1.0"
+  WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1

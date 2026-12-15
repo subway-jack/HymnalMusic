@@ -6,12 +6,20 @@
 
 桌面安装包内置 342 本歌本的目录，共 145,139 条记录。打开后点「随便听听」就能开始选歌，音频和歌谱按需联网获取。[全部版本](https://github.com/subway-jack/HymnalMusic/releases)
 
-- **macOS 0.12.1** 适用于 Apple Silicon 和 macOS 14 及以上版本。打开磁盘映像，将「诗歌本 Music」拖到「应用程序」。已有导入曲库的用户会优先使用本地数据。应用采用临时签名，尚未经过 Apple 公证。[下载 DMG](https://github.com/subway-jack/HymnalMusic/releases/download/v0.12.1/HymnalMusic-macOS-0.12.1-arm64.dmg)
-- **Windows 0.1.0** 适用于 Windows 10 22H2 和 Windows 11 x64。双击安装，完成后可从桌面或开始菜单打开。安装程序会按需联网安装 Microsoft Edge WebView2 运行时。安装包尚未签名。[下载 EXE](https://github.com/subway-jack/HymnalMusic/releases/download/v0.12.1/HymnalMusic-Windows-0.1.0-x64-Setup.exe)
-- **Android 0.3.0** 适用于 Android 8 及以上版本，需使用支持原生 dialog 元素的系统 WebView。[下载 APK 测试包](https://github.com/subway-jack/HymnalMusic/releases/download/v0.12.1/HymnalMusic-Android-0.3.0-debug.apk)
-- **iOS 0.3.0** 解压后打开 `Mobile/iOS/HymnalMusic.xcodeproj`，在 Signing & Capabilities 选择自己的 Team 和设备，运行到 iOS 16 及以上版本的设备。[下载 Xcode 工程](https://github.com/subway-jack/HymnalMusic/releases/download/v0.12.1/HymnalMusic-iOS-0.3.0.zip)
+- **macOS 0.12.2** 适用于 Apple Silicon 和 macOS 14 及以上版本。打开磁盘映像，将「诗歌本 Music」拖到「应用程序」。已有导入曲库的用户会优先使用本地数据。应用采用临时签名，尚未经过 Apple 公证。[下载 DMG](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-macOS-arm64.dmg)
+- **Windows 0.1.1** 适用于 Windows 10 22H2 和 Windows 11 x64。双击安装，完成后可从桌面或开始菜单打开。安装程序会按需联网安装 Microsoft Edge WebView2 运行时。安装包尚未签名。[下载 EXE](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Windows-x64-Setup.exe)
+- **Android 0.3.1** 适用于 Android 8 及以上版本，需使用支持原生 dialog 元素的系统 WebView。[下载 APK 测试包](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Android.apk)
+- **iOS 0.3.1** 解压后打开 `Mobile/iOS/HymnalMusic.xcodeproj`，在 Signing & Capabilities 选择自己的 Team 和设备，运行到 iOS 16 及以上版本的设备。[下载 Xcode 工程](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-iOS.zip)
 
 应用标志「展卷成歌」结合展开的歌本、旋律线与留白音符。可编辑母版、透明标志和 macOS 图标位于 [Assets/Brand](Assets/Brand/README.md)；`build.sh` 自动从 SVG 生成各尺寸并打包。单独更新图标可运行 `swift Scripts/build_brand.swift "$PWD"`。
+
+## 自动更新
+
+首次使用请安装上面的版本。下载链接随 GitHub 最新正式版更新。
+
+- Mac 通过 Sparkle 每天检查一次，默认在后台下载并于退出时安装。可在「设置」底部调整，也可从应用菜单选「检查更新」。
+- Windows 通过 WinSparkle 每天检查一次，发现新版后提示安装。点右上角「•••」可以手动检查、切换自动检查或打开 GitHub。
+- 手机上每天首次打开时检查，发现新版时在「•••」显示红点。点开可下载安卓 APK 或 iOS 工程。安卓由系统确认安装，iOS 需重新在 Xcode 中签名运行。
 
 ## 从源码运行
 
@@ -34,6 +42,12 @@ zsh build.sh
 
 - 执行 `zsh Scripts/package_mac.sh` 导出原生曲目索引、打包应用并校验 DMG。
 - 安装 Mono 和 NSIS 3 后，依次执行 `python3 Mobile/prepare.py`、`python3 Windows/build.py` 生成 Windows 安装程序。构建时会下载并校验 WebView2 SDK 和微软的运行时引导程序。Windows 版按录音 ID 复用缓存，自动回收上限为 100 MB，用户资料保存在 `%LOCALAPPDATA%\HymnalMusic`。
+
+### 发布更新
+
+在同一份源码下生成两个桌面安装包、手机资源和 Debug APK。目录 `dist/` 顶层只放当前版本的 DMG 与 EXE。增加 Mac 构建号和各平台版本号后，用 OpenSSL 3 和 `/usr/bin/python3 Scripts/prepare_release.py` 生成 `dist/v<Mac 版本>/`，将其中所有文件一起上传至同名 GitHub Release，再设为 Latest。
+
+桌面更新使用 Ed25519 验签。`Config/updates-public-key.txt` 是随应用分发的公钥。发布时使用本机匹配的签名私钥，可通过 `--key` 指定文件。`macOS.xml`、`Windows.xml` 与 `mobile.json` 是客户端读取的固定入口，桌面包的下载地址绑定到对应发布标签。
 
 ## 自动批处理
 
@@ -100,7 +114,7 @@ zsh build.sh
 - 通过「导入当前版本音频」关联本地 MP3/M4A/WAV 等音频。导入过程保留音频原始字节。
 - 设置中选择缓存容量（默认 1 GB），当前官网录音可标为「保留离线」。
 
-## 手机测试版 0.3.0
+## 手机测试版 0.3.1
 
 在已导入曲库的仓库根目录运行 `python3 Mobile/prepare.py`，需 ImageMagick 和 ICU 的 `uconv`。该命令生成 `output/Mobile/Web`、图标、歌本覆盖表 `coverage.csv` 和统计 `coverage.json`。包内包含目录、已有的专题、封面、明确关联的音源和可选的推荐索引。音频和歌谱按需获取，收听记录和喜爱按设备保存。覆盖表中的歌词数量统计 Mac 源库按曲目 ID 匹配的歌词。
 
@@ -192,6 +206,6 @@ zsh test.sh
 
 使用 Xcode Command Line Tools、SwiftUI、PDFKit、AVFoundation、Core Image 和系统 SQLite。音频校验/转码使用 `/opt/homebrew/bin/ffmpeg` 与 `ffprobe`。本机临时签名。
 
-默认签名构建产物位于 `~/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.1.app`，避免桌面同步服务在签名后追加 Finder 元数据。`HYMN_APP_OUTPUT` 可指定其他输出目录。构建的应用独立存放。
+默认签名构建产物位于 `~/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.2.app`，避免桌面同步服务在签名后追加 Finder 元数据。`HYMN_APP_OUTPUT` 可指定其他输出目录。构建的应用独立存放。
 
 测试覆盖真实库检索、音频解码与静音播放、独立收藏、常用搭配恢复、场景筛选、电台补歌、预加载请求复用、缓存去重与回收、渐进 Range 读取、批处理恢复、元数据覆盖规则、原谱自动下载、整页适配及阅读配色。测试使用临时目录保存可写状态，原版数据库只读。真实曲库测试需要本机已完成导入。

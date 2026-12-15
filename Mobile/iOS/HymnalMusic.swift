@@ -52,6 +52,8 @@ private struct Command: Decodable {
 
 @MainActor
 final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    private static let release = URL(string: "https://github.com/subway-jack/HymnalMusic/releases/latest")!
+    private var updateCheck: Task<Void, Never>?
     weak var browser: WKWebView?
     private let player = AVPlayer()
     private var queue: [Track] = []
@@ -102,6 +104,7 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     }
 
     func stop() {
+        updateCheck?.cancel()
         network.cancel()
         cancelUpcoming()
         audioTask?.cancel()
@@ -132,7 +135,26 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
         guard message.frameInfo.isMainFrame, let raw = message.body as? String,
               let event = try? JSONDecoder().decode(Command.self, from: Data(raw.utf8)) else { return }
         switch event.type {
-        case "ready": report()
+        case "ready":
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            send(["type": "platform", "platform": "iOS", "version": version])
+            report()
+        case "checkUpdates":
+            updateCheck?.cancel()
+            updateCheck = Task { [weak self] in
+                let url = Self.release.appendingPathComponent("download/mobile.json")
+                let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                var latest = ""
+                if let (data, response) = try? await URLSession.shared.data(for: request),
+                   (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 4096,
+                   let feed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   feed["schema_version"] as? Int == 1 {
+                    latest = feed["iOS"] as? String ?? ""
+                }
+                if !Task.isCancelled { self?.send(["type": "update", "latest": latest]) }
+            }
+        case "releases": UIApplication.shared.open(Self.release)
+        case "upgrade": UIApplication.shared.open(Self.release.appendingPathComponent("download/HymnalMusic-iOS.zip"))
         case "play":
             guard let tracks = event.items, (1...40).contains(tracks.count) else { return }
             station = event.station ?? ""
