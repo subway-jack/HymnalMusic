@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:">
+  <title>诗歌本 Music</title>
+  <link rel="stylesheet" href="music.css">
+  <script defer src="library.js"></script>
+  <script defer src="music.js"></script>
+</head>
+<body>
+  <header>
+    <h1 id="title">现在聆听</h1>
+    <button data-action="search" aria-label="搜索"><span class="searchIcon"></span></button>
+  </header>
+  <section id="finder" hidden>
+    <input type="search" placeholder="歌名、首字母、歌本、主题或编号" id="query">
+    <button data-action="cancel">取消</button>
+  </section>
+  <main id="main"><p>正在读取曲库…</p></main>
+  <footer>
+    <div id="now" hidden>
+      <div class="row">
+        <button class="label" data-action="versions" id="current"></button>
+        <button data-action="previous" aria-label="上一首">◀◀</button>
+        <button data-action="toggle" id="toggle" aria-label="播放或暂停">▶</button>
+        <button data-action="next" aria-label="下一首">▶▶</button>
+      </div>
+      <input type="range" aria-label="播放位置" id="seek" min="0" max="1" step="0.1" value="0">
+    </div>
+    <nav>
+      <button data-action="home">聆听</button>
+      <button data-action="books">歌本</button>
+      <button data-action="favorites">喜爱</button>
+      <button data-action="queue">待播</button>
+    </nav>
+  </footer>
+  <dialog id="sheet">
+    <div class="sheetHeader">
+      <button data-action="close">关闭</button>
+      <strong id="sheetTitle"></strong>
+      <button data-action="back" id="back" hidden>返回</button>
+    </div>
+    <button id="listening" data-action="toggle" hidden></button>
+    <button id="savePair" data-action="savePair" hidden>记住搭配</button>
+    <div id="body"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -7,7 +7,7 @@ xcrun swiftc -swift-version 5 -O \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/library-smoke"
 "$TASK_ROOT/build/library-smoke"
 xcrun swiftc -swift-version 5 -O \
-  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/StateSmoke.swift" \
+  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Recommendations.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/StateSmoke.swift" \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/state-smoke"
 "$TASK_ROOT/build/state-smoke"
 xcrun swiftc -swift-version 5 -O \
@@ -15,7 +15,7 @@ xcrun swiftc -swift-version 5 -O \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/download-smoke"
 "$TASK_ROOT/build/download-smoke"
 xcrun swiftc -swift-version 5 -O \
-  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/AudioCoreSmoke.swift" \
+  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Recommendations.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/AudioCoreSmoke.swift" \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/audio-core-smoke"
 "$TASK_ROOT/build/audio-core-smoke"
 NETWORK_PYTHON="$HOME/Library/Application Support/HymnalMusic/engines/network/bin/python"
@@ -35,6 +35,6 @@ xcrun swiftc -swift-version 5 -O \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/recording-reader-smoke"
 "$TASK_ROOT/build/recording-reader-smoke"
 xcrun swiftc -swift-version 5 -O \
-  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/ScoreReaderSmoke.swift" \
+  "$TASK_ROOT/Sources/Library.swift" "$TASK_ROOT/Sources/Lyrics.swift" "$TASK_ROOT/Sources/Scores.swift" "$TASK_ROOT/Sources/Downloads.swift" "$TASK_ROOT/Sources/Recommendations.swift" "$TASK_ROOT/Sources/Player.swift" "$TASK_ROOT/Tests/ScoreReaderSmoke.swift" \
   -framework AppKit -framework AVFoundation -framework SwiftUI -framework PDFKit -lsqlite3 -o "$TASK_ROOT/build/score-reader-smoke"
 "$TASK_ROOT/build/score-reader-smoke"

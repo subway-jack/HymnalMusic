@@ -135,6 +135,54 @@ class ServiceSmoke(unittest.TestCase):
         self.assertFalse((self.root / "audio").exists())
         self.assertFalse((self.root / "audio.partial").exists())
 
+    def test_stream_resumes_on_a_validated_range(self):
+        payload = self.responses[0].body
+        start = Response(payload[:1024], length=len(payload))
+        start.headers["etag"] = '"v1"'
+        tail = Response(payload[1024:], status=206)
+        tail.headers.update({"etag": '"v1"', "content-range": "bytes 1024-2047/2048"})
+        self.responses = [start, tail]
+        retries, sizes = [], []
+        with patch.object(service.time, "sleep"):
+            self.fetch(progress=lambda p, n, *_: sizes.append(n), on_retry=retries.append)
+        self.assertEqual(retries, [1])
+        self.assertEqual(sizes, [0, 1024, 2048, 2048])
+        self.assertEqual(self.calls[1][1]["headers"]["Range"], "bytes=1024-")
+        self.assertEqual(self.calls[1][1]["headers"]["If-Range"], '"v1"')
+        self.assertEqual((self.root / "audio").read_bytes(), payload)
+
+    def test_stream_replay_checks_every_prefix_byte_and_limits_retries(self):
+        payload = self.responses[0].body
+        start = Response(payload[:1024], length=len(payload))
+        self.responses = [start, Response(payload)]
+        retries = []
+        with patch.object(service.time, "sleep"):
+            self.fetch(progress=lambda *_: None, on_retry=retries.append)
+            self.assertEqual((self.root / "audio").read_bytes(), payload)
+            self.assertNotIn("Range", self.calls[1][1]["headers"])
+            (self.root / "audio").unlink()
+            self.responses = [start, Response(payload[:1023] + b"Z" + payload[1024:])]
+            with self.assertRaisesRegex(ValueError, "prefix changed"):
+                self.fetch(progress=lambda *_: None, on_retry=retries.append)
+            retries.clear()
+            self.responses = [start, start, start]
+            with self.assertRaises(ConnectionError):
+                self.fetch(progress=lambda *_: None, on_retry=retries.append)
+        self.assertEqual(retries, [1, 2])
+        self.assertFalse((self.root / "audio").exists())
+        self.assertFalse((self.root / "audio.partial").exists())
+
+    def test_stream_rejects_wrong_offset_or_changed_recording(self):
+        start = Response(length=4096)
+        start.headers["etag"] = '"v1"'
+        for etag, interval in [('"v2"', "bytes 2048-4095/4096"), ('"v1"', "bytes 1024-3071/4096")]:
+            tail = Response(status=206)
+            tail.headers.update({"etag": etag, "content-range": interval})
+            self.responses = [start, tail]
+            with patch.object(service.time, "sleep"), self.assertRaises(ValueError):
+                self.fetch(progress=lambda *_: None, on_retry=lambda _: None)
+            self.assertFalse((self.root / "audio").exists())
+
     def test_backup_route_preserves_recording_id(self):
         backup = "https://31.hxoihyia.xyz:9013/api"
         self.responses = [Response(status=503), Response()]

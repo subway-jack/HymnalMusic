@@ -1,5 +1,9 @@
 # Local build products and development environments
 /build/
+/Mobile/Android/build/
+/Mobile/Android/.gradle/
+/Mobile/Android/local.properties
+/Mobile/iOS/**/xcuserdata/
 /dist/
 /output/
 *.app/

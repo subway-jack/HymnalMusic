@@ -92,10 +92,10 @@ def allowed(url):
         raise ValueError("Only the public HTTPS Lamb Music host is supported")
 
 
-def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=(12, 180), max_seconds=None):
+def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=(12, 180), max_seconds=None, on_retry=None):
     allowed(url)
     if urlparse(url).hostname != HOST:
-        return hymnal_service.fetch(url, output, cache, maximum, progress, rename_lock, timeout, max_seconds)
+        return hymnal_service.fetch(url, output, cache, maximum, progress, rename_lock, timeout, max_seconds, on_retry)
     key, addresses = record(cache)
     error = None
     partial = output.with_name(output.name + ".partial")
@@ -111,7 +111,10 @@ def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=
                         # windows. Set an explicit total deadline for batch work.
                         options[CurlOpt.TIMEOUT_MS] = int(max_seconds * 1000)
                     with requests.Session(impersonate="chrome", verify=True, curl_options=options) as session:
-                        with session.stream("GET", current, allow_redirects=False, timeout=timeout) as response:
+                        def open_recording(headers):
+                            return session.stream("GET", current, headers=headers, allow_redirects=False, timeout=timeout)
+
+                        with open_recording({}) as response:
                             if response.status_code in (301, 302, 303, 307, 308):
                                 current = urljoin(current, response.headers["location"])
                                 continue
@@ -124,7 +127,7 @@ def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=
                             with partial.open("wb") as stream:
                                 if progress:
                                     progress(partial, 0, total, False)
-                                for chunk in response.iter_content(65536):
+                                for chunk in hymnal_service.audio_chunks(response, open_recording, partial, total, on_retry):
                                     size += len(chunk)
                                     if size > maximum:
                                         raise ValueError("Response is larger than allowed")
@@ -159,6 +162,7 @@ class ProgressiveAudio:
         self.received = self.total = 0
         self.complete = False
         self.error = None
+        self.retries = 0
         self.condition = threading.Condition()
         self.token = secrets.token_urlsafe(24)
         self.last_write = 0
@@ -245,6 +249,7 @@ class ProgressiveAudio:
 
     def update(self, path, received, total, complete):
         with self.condition:
+            self.retries = 0
             self.path, self.received, self.total, self.complete = path, received, total, complete
             self.condition.notify_all()
             if complete or time.monotonic()-self.last_write > .2 or received == 0:
@@ -253,10 +258,15 @@ class ProgressiveAudio:
     def write_state(self):
         self.last_write = time.monotonic()
         data = {"url": self.url, "received": self.received, "total": self.total,
-                "complete": self.complete, "error": self.error}
+                "complete": self.complete, "error": self.error, "retries": self.retries}
         temporary = self.state_path.with_suffix(".new")
         temporary.write_text(json.dumps(data))
         temporary.replace(self.state_path)
+
+    def retry(self, attempt):
+        with self.condition:
+            self.retries = attempt
+            self.write_state()
 
     def fail(self, error):
         with self.condition:
@@ -279,7 +289,11 @@ def main():
     args = parser.parse_args()
     stream = ProgressiveAudio(args.serve_state) if args.serve_state else None
     try:
-        result = fetch(args.url, args.output, args.cache, args.max_bytes, stream.update if stream else None, stream.condition if stream else None)
+        if stream:
+            result = fetch(args.url, args.output, args.cache, args.max_bytes, stream.update, stream.condition,
+                           timeout=(6, 15), on_retry=stream.retry)
+        else:
+            result = fetch(args.url, args.output, args.cache, args.max_bytes)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if stream:
             while True:

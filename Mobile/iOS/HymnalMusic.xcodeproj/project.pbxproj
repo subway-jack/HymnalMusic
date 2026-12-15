@@ -1,0 +1,183 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A10000000000000000000001 = {isa = PBXBuildFile; fileRef = A20000000000000000000001; };
+        A10000000000000000000002 = {isa = PBXBuildFile; fileRef = A20000000000000000000002; };
+        A10000000000000000000003 = {isa = PBXBuildFile; fileRef = A20000000000000000000003; };
+        A10000000000000000000004 = {isa = PBXBuildFile; fileRef = A20000000000000000000004; };
+
+        A10000000000000000000007 = {isa = PBXBuildFile; fileRef = A20000000000000000000007; };
+        A20000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = image.png; name = "Icon60@2x.png"; path = "../../output/Mobile/Icon60@2x.png"; sourceTree = SOURCE_ROOT; };
+        A10000000000000000000008 = {isa = PBXBuildFile; fileRef = A20000000000000000000008; };
+        A20000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = image.png; name = "Icon60@3x.png"; path = "../../output/Mobile/Icon60@3x.png"; sourceTree = SOURCE_ROOT; };
+        A10000000000000000000009 = {isa = PBXBuildFile; fileRef = A20000000000000000000009; };
+        A20000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = image.png; name = "Icon76@2x.png"; path = "../../output/Mobile/Icon76@2x.png"; sourceTree = SOURCE_ROOT; };
+        A1000000000000000000000A = {isa = PBXBuildFile; fileRef = A2000000000000000000000A; };
+        A2000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = image.png; name = "Icon83@2x.png"; path = "../../output/Mobile/Icon83@2x.png"; sourceTree = SOURCE_ROOT; };
+
+        A20000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HymnalMusic.swift; sourceTree = "<group>"; };
+        A20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSource.swift; sourceTree = "<group>"; };
+        A20000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = folder; name = Web; path = ../../output/Mobile/Web; sourceTree = SOURCE_ROOT; };
+        A20000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = ../../output/Mobile/Assets.xcassets; sourceTree = SOURCE_ROOT; };
+        A20000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        A20000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HymnalMusic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+        B10000000000000000000001 = {
+            isa = PBXGroup;
+            children = (
+                A20000000000000000000001,
+                A20000000000000000000002,
+                A20000000000000000000003,
+                A20000000000000000000004,
+                A20000000000000000000005,
+                A20000000000000000000007,
+                A20000000000000000000008,
+                A20000000000000000000009,
+                A2000000000000000000000A,
+                B10000000000000000000002,
+            );
+            sourceTree = "<group>";
+        };
+        B10000000000000000000002 = {
+            isa = PBXGroup;
+            children = (A20000000000000000000006,);
+            name = Products;
+            sourceTree = "<group>";
+        };
+
+        C10000000000000000000001 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = F00000000000000000000002;
+            buildPhases = (
+                D10000000000000000000001,
+                D10000000000000000000002,
+                D10000000000000000000003,
+            );
+            buildRules = ();
+            dependencies = ();
+            name = HymnalMusic;
+            productName = HymnalMusic;
+            productReference = A20000000000000000000006;
+            productType = "com.apple.product-type.application";
+        };
+        C10000000000000000000002 = {
+            isa = PBXProject;
+            buildConfigurationList = F00000000000000000000001;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = "zh-Hans";
+            hasScannedForEncodings = 0;
+            knownRegions = ("zh-Hans", en, Base,);
+            mainGroup = B10000000000000000000001;
+            productRefGroup = B10000000000000000000002;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (C10000000000000000000001,);
+        };
+
+        D10000000000000000000001 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (A10000000000000000000001, A10000000000000000000002,);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        D10000000000000000000002 = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        D10000000000000000000003 = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                A10000000000000000000003,
+                A10000000000000000000004,
+                A10000000000000000000007,
+                A10000000000000000000008,
+                A10000000000000000000009,
+                A1000000000000000000000A,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+
+        F00000000000000000000001 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (F10000000000000000000000, F10000000000000000000001,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        F00000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (F20000000000000000000000, F20000000000000000000001,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+
+        F10000000000000000000000 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                CLANG_ENABLE_OBJC_ARC = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                SDKROOT = iphoneos;
+                SWIFT_VERSION = 5.0;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+            };
+            name = Debug;
+        };
+        F20000000000000000000000 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                EXCLUDED_SOURCE_FILE_NAMES = Assets.xcassets;
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 3;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = Info.plist;
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                MARKETING_VERSION = 0.3.0;
+                PRODUCT_BUNDLE_IDENTIFIER = local.hymnal.music.mobile;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Debug;
+        };
+
+        F10000000000000000000001 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                CLANG_ENABLE_OBJC_ARC = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+                SDKROOT = iphoneos;
+                SWIFT_VERSION = 5.0;
+                SWIFT_OPTIMIZATION_LEVEL = "-O";
+                SWIFT_COMPILATION_MODE = wholemodule;
+            };
+            name = Release;
+        };
+        F20000000000000000000001 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                EXCLUDED_SOURCE_FILE_NAMES = "Icon*.png";
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 3;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = Info.plist;
+                INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+                MARKETING_VERSION = 0.3.0;
+                PRODUCT_BUNDLE_IDENTIFIER = local.hymnal.music.mobile;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Release;
+        };
+    };
+    rootObject = C10000000000000000000002;
+}

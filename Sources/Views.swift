@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 enum MusicStyle {
     static let accent = Color(red:0.93,green:0.16,blue:0.29)
@@ -52,16 +53,11 @@ struct BookArtwork: View {
                 }
                 if !compact {
                     VStack(alignment:.leading,spacing:0) {
-                        Text("HYMN COLLECTION").font(.system(size:max(7,w * 0.043),weight:.medium,design:.rounded)).tracking(w * 0.012).opacity(0.66)
                         Spacer(minLength:4)
                         Text(name).font(.system(size:w * (name.count > 6 ? 0.13 : 0.17),weight:.semibold,design:.serif))
                             .tracking(w * 0.015).lineLimit(3).minimumScaleFactor(0.6)
+                            .frame(maxWidth:.infinity,alignment:.leading)
                         Spacer(minLength:4)
-                        HStack {
-                            Text("诗歌本").font(.system(size:max(9,w * 0.06),weight:.medium)).opacity(0.8)
-                            Spacer()
-                            Image(systemName:"music.note").font(.system(size:w * 0.085))
-                        }
                     }.padding(w * 0.12).foregroundStyle(Color(white:0.96))
                 } else {
                     Text(String(name.prefix(1))).font(.system(size:w * 0.44,weight:.medium,design:.serif))
@@ -69,6 +65,59 @@ struct BookArtwork: View {
                 }
             }
         }.aspectRatio(1,contentMode:.fit).clipShape(RoundedRectangle(cornerRadius:compact ? 5 : 8))
+    }
+}
+
+private actor CoverImages {
+    static let shared = CoverImages()
+    private let cache = NSCache<NSString, CGImage>()
+
+    init() {
+        cache.countLimit = 48
+        cache.totalCostLimit = 8 * 1024 * 1024
+    }
+
+    func image(for cover: HymnCover) -> CGImage? {
+        let key = "\(cover.sha256):\(cover.url.path)" as NSString
+        if let image = cache.object(forKey: key) { return image }
+        guard let data = cover.verifiedData(),
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 400,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        return image
+    }
+}
+
+private struct SongArtwork: View {
+    @EnvironmentObject var store: LibraryStore
+    let song: Hymn
+    var compact = true
+    @State private var loaded: (cover: HymnCover, image: CGImage)?
+
+    var body: some View {
+        let cover = store.database?.covers[song.id]
+        Group {
+            if let loaded, loaded.cover == cover {
+                Image(decorative: loaded.image, scale: 1)
+                    .resizable().scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: compact ? 5 : 8))
+            } else {
+                BookArtwork(name: song.book, id: song.bookID, compact: compact)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
+        .task(id: cover) {
+            guard let cover, let image = await CoverImages.shared.image(for: cover), !Task.isCancelled else { return }
+            loaded = (cover, image)
+        }
     }
 }
 
@@ -96,9 +145,14 @@ struct RootView: View {
                             else {
                                 switch store.route {
                                 case .listen: ListenView()
+                                case .recommendations:
+                                    ScrollView {
+                                        RecommendationSection(compact: false).padding(30)
+                                    }
                                 case .books: BooksPage()
+                                case .discover: DiscoveryPage()
                                 case .settings: SettingsPage()
-                                default: SongListPage()
+                                default: SongListPage().id(store.route)
                                 }
                             }
                         }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -119,10 +173,13 @@ struct RootView: View {
         .tint(MusicStyle.accent)
         .preferredColorScheme(store.colorScheme)
         .background(.background)
+        .sheet(item: $store.versionSong) { song in
+            VersionBrowser(song: song, player: player)
+        }
         .alert("播放提示",isPresented:Binding(get:{player.failure != nil},set:{if !$0 {player.failure = nil}})) {
             Button("知道了",role:.cancel) { player.failure = nil }
         } message: { Text(player.failure ?? "") }
-        .alert("保存提示",isPresented:Binding(get:{store.message != nil},set:{if !$0 {store.message = nil}})) {
+        .alert("提示",isPresented:Binding(get:{store.message != nil},set:{if !$0 {store.message = nil}})) {
             Button("知道了",role:.cancel) { store.message = nil }
         } message: { Text(store.message ?? "") }
         .background {
@@ -136,14 +193,14 @@ struct RootView: View {
             IconButton(symbol:"sidebar.left",help:"显示或隐藏侧栏") { sidebarVisible.toggle() }
             if store.showReader {
                 Button { store.showReader = false } label: { Label("返回",systemImage:"chevron.left") }.buttonStyle(.plain).foregroundStyle(.secondary)
+            } else if store.search.isEmpty, store.currentCollection != nil {
+                Button { store.navigate(.discover) } label: { Label("专辑与主题", systemImage: "chevron.left") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
             } else {
                 Text(store.title).font(.system(size:14,weight:.semibold))
             }
             Spacer()
             if store.loading { ProgressView().controlSize(.small) }
-            if store.database != nil {
-                Label("本地资料库",systemImage:"internaldrive").font(.system(size:11)).foregroundStyle(.tertiary)
-            }
             IconButton(symbol:"text.bubble",help:"显示歌词",active:store.inspector) {
                 store.inspector.toggle(); store.showQueue = false
             }
@@ -178,29 +235,36 @@ struct SidebarView: View {
             }.padding(.top,52).padding(.bottom,25).padding(.horizontal,22)
             HStack(spacing:7) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索诗歌、歌本、编号",text:$store.search).textFieldStyle(.plain)
-                    .font(.system(size:12)).focused(searchFocused).accessibilityLabel("搜索诗歌、歌本、编号")
+                TextField("搜索诗歌、专辑、主题",text:$store.search).textFieldStyle(.plain)
+                    .font(.system(size:12)).focused(searchFocused)
+                    .accessibilityLabel("搜索诗歌、歌本、编号、专辑、主题或演唱者")
+                    .help("输入歌名、歌本、编号、拼音首字母、专辑、主题或演唱者")
                 if !store.search.isEmpty {
                     Button { store.search = "" } label: { Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).accessibilityLabel("清除搜索")
                 }
             }.padding(9).background(.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:7)).padding(.horizontal,14).padding(.bottom,22)
-            nav("现在聆听",symbol:"play.square",route:.listen)
-            section("资料库")
-            nav("歌本",symbol:"square.stack",route:.books)
-            nav("全部诗歌",symbol:"music.note.list",route:.songs)
-            nav("喜爱的诗歌",symbol:"heart",route:.favorites)
-            nav("最近浏览",symbol:"clock",route:.recent)
-            nav("已下载",symbol:"arrow.down.circle",route:.downloads)
-            section("常用歌本")
-            ForEach(store.featuredBooks.prefix(5)) { book in
-                nav(book.name,symbol:"book.closed",route:.book(book.id),small:true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    nav("现在聆听",symbol:"play.square",route:.listen)
+                    nav("为你推荐", symbol: "sparkles", route: .recommendations)
+                    section("资料库")
+                    nav("歌本",symbol:"square.stack",route:.books)
+                    if store.hasCollections {
+                        nav("专辑与主题", symbol: "square.stack.3d.up", route: .discover)
+                    }
+                    nav("全部诗歌",symbol:"music.note.list",route:.songs)
+                    nav("喜爱的诗歌",symbol:"heart",route:.favorites)
+                    nav("最近播放", symbol: "play.circle", route: .history)
+                    nav("最近浏览",symbol:"clock",route:.recent)
+                    nav("已下载",symbol:"arrow.down.circle",route:.downloads)
+                    section("常用歌本")
+                    ForEach(store.featuredBooks.prefix(5)) { book in
+                        nav(book.name,symbol:"book.closed",route:.book(book.id),small:true)
+                    }
+                }
             }
-            Spacer(minLength:16)
-            nav("设置",symbol:"gearshape",route:.settings)
-            HStack(spacing:6) {
-                Circle().fill(.green.opacity(0.75)).frame(width:6,height:6)
-                Text("离线也能赞美").font(.system(size:10)).foregroundStyle(.tertiary)
-            }.padding(.leading,23).padding(.top,14).padding(.bottom,20)
+            .padding(.bottom, 8)
+            nav("设置",symbol:"gearshape",route:.settings).padding(.bottom,16)
         }.frame(maxHeight:.infinity).background(.bar)
     }
     private func section(_ title: String) -> some View {
@@ -208,7 +272,7 @@ struct SidebarView: View {
             .padding(.leading,23).padding(.top,24).padding(.bottom,8)
     }
     private func nav(_ title: String, symbol: String, route: Destination, small: Bool = false) -> some View {
-        let selected = store.route == route && store.search.isEmpty
+        let selected = (store.route == route || (route == .discover && store.route.isDiscovery)) && store.search.isEmpty
         return Button { store.navigate(route) } label: {
             HStack(spacing:11) {
                 Image(systemName:symbol).font(.system(size:small ? 13 : 17,weight:.regular)).foregroundStyle(MusicStyle.accent).frame(width:22)
@@ -226,67 +290,292 @@ struct ListenView: View {
     @EnvironmentObject var store: LibraryStore
     var body: some View {
         ScrollView {
-            VStack(alignment:.leading,spacing:30) {
-                VStack(alignment:.leading,spacing:8) {
-                    Text("现在聆听").font(.system(size:32,weight:.bold))
-                    Text("让熟悉的旋律，陪伴每一天。").font(.system(size:14)).foregroundStyle(.secondary)
-                }.padding(.top,5)
-                HStack(spacing:18) {
-                    feature(title:"此刻，安静聆听",subtitle:"灵栖清泉",eyebrow:"精选歌本",bookName:"灵栖清泉",color:Color(red:0.19,green:0.31,blue:0.36),symbol:"waveform")
-                    feature(title:"把赞美带在身边",subtitle:"你的离线诗歌与歌谱",eyebrow:"随时赞美",bookName:nil,color:Color(red:0.66,green:0.39,blue:0.29),symbol:"music.note")
-                }.frame(height:230)
-                VStack(alignment:.leading,spacing:16) {
-                    sectionTitle("常用歌本",action:"查看全部") { store.navigate(.books) }
-                    LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:18),count:max(3,min(5,store.featuredBooks.count))),alignment:.leading,spacing:22) {
-                        ForEach(store.featuredBooks.prefix(5)) { book in BookTile(book:book) }
+            LazyVStack(alignment:.leading,spacing:24) {
+                HStack(spacing: 12) {
+                    Button(action: store.playQuickMix) {
+                        Label("随便听听", systemImage: "play.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .padding(.horizontal, 20).frame(height: 38)
+                            .foregroundStyle(.white)
+                            .background(Color(red:0.78,green:0.13,blue:0.28),in:Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!store.canQuickPlay)
+                    .help("从推荐里挑一首开始连播，优先播放本地录音（⌘↩）")
+                    RadioControls(player: store.player)
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                    ForEach(ListeningScene.all) { scene in
+                        Button { store.playRadio(scene) } label: {
+                            Label(scene.name, systemImage: scene.symbol)
+                                .frame(maxWidth: .infinity, minHeight: 30).font(.system(size: 12, weight: .medium))
+                        }.buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .disabled(store.database == nil || store.startingRadio)
                     }
                 }
-                VStack(alignment:.leading,spacing:10) {
-                    sectionTitle("最近浏览",action:"查看全部") { store.navigate(.recent) }
-                    if store.recent.isEmpty {
-                        Text("打开一首诗歌，从这里继续。").font(.system(size:13)).foregroundStyle(.secondary).padding(.vertical,20)
-                    } else {
-                        ForEach(Array(store.recent.prefix(5).enumerated()),id:\.element.id) { index,song in SongRow(song:song,index:index,queue:store.recent) }
-                    }
-                }
-            }.padding(.horizontal,34).padding(.top,22).padding(.bottom,40)
-        }
-    }
-    private func feature(title:String,subtitle:String,eyebrow:String,bookName:String?,color:Color,symbol:String) -> some View {
-        Button {
-            if let name = bookName, let book = store.books.first(where:{$0.name == name}) { store.navigate(.book(book.id)) }
-            else { store.navigate(.downloads) }
-        } label: {
-            ZStack(alignment:.leading) {
-                color
-                GeometryReader { geometry in
-                    Canvas { context,size in
-                        for i in 0..<12 {
-                            var path = Path()
-                            path.addEllipse(in:CGRect(x:size.width * 0.47 + CGFloat(i) * 12,y:32 + CGFloat(i) * 2,width:size.height * 1.6,height:size.height * 1.6))
-                            context.stroke(path,with:.color(.white.opacity(0.09)),lineWidth:1)
+                RecommendationSection(compact: true)
+                if !store.pairs.isEmpty {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        Text("我的常用版本").font(.system(size: 21, weight: .bold))
+                        ForEach(store.pairs) { pair in
+                            HStack {
+                                Button {
+                                    store.select(pair.recording, play: true, queue: [pair.recording])
+                                    store.showReader = true
+                                    store.detailMode = "歌谱"
+                                } label: {
+                                    HStack {
+                                        SongArtwork(song: pair.recording).frame(width: 38, height: 38)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(pair.recording.versionTitle.base).font(.headline)
+                                            Text("谱 · \(pair.score.versionLabel)    \(pair.backing ? "伴奏" : "演唱") · \(pair.recording.versionLabel)")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                Button("移除") { store.togglePair(pair) }.controlSize(.small)
+                            }
                         }
                     }
-                    Image(systemName:symbol).font(.system(size:86,weight:.ultraLight)).foregroundStyle(.white.opacity(0.15))
-                        .position(x:geometry.size.width * 0.82,y:geometry.size.height * 0.48)
                 }
-                VStack(alignment:.leading,spacing:0) {
-                    Text(eyebrow).font(.system(size:11,weight:.semibold)).tracking(1.5).opacity(0.75)
-                    Spacer()
-                    Text(title).font(.system(size:27,weight:.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-                    HStack {
-                        Text(subtitle).font(.system(size:13)).opacity(0.8)
-                        Spacer()
-                        Image(systemName:"arrow.right").font(.system(size:16,weight:.medium))
-                    }.padding(.top,9)
-                }.padding(25).foregroundStyle(Color(white:0.98))
-            }.clipShape(RoundedRectangle(cornerRadius:10)).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("\(title)，\(subtitle)")
+            }.padding(.horizontal, 34).padding(.top, 26).padding(.bottom, 38)
+        }
     }
-    private func sectionTitle(_ title:String,action:String,perform:@escaping ()->Void) -> some View {
-        HStack(alignment:.firstTextBaseline) {
-            Text(title).font(.system(size:21,weight:.bold)); Spacer()
-            Button(action,action:perform).buttonStyle(.plain).font(.system(size:12)).foregroundStyle(MusicStyle.accent)
+}
+
+private struct RadioControls: View {
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var player: HymnPlayer
+
+    var body: some View {
+        Button { store.playRadio() } label: {
+            Label("私人电台", systemImage: "dot.radiowaves.left.and.right")
+        }.controlSize(.large).disabled(store.database == nil || store.startingRadio)
+        Spacer(minLength: 8)
+        if store.startingRadio { ProgressView().controlSize(.small) }
+        if let title = player.radioTitle {
+            Text(title).foregroundStyle(.secondary).lineLimit(1)
+            Button("结束电台") { store.endRadio() }.controlSize(.small)
+        }
+    }
+}
+
+private struct RecommendationSection: View {
+    @EnvironmentObject private var store: LibraryStore
+    let compact: Bool
+
+    var body: some View {
+        let mix = store.recommendations
+        let queue = mix.map(\.song)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Text("为你推荐").font(.system(size: compact ? 21 : 32, weight: .bold))
+                if store.preparingMix { ProgressView().controlSize(.small) }
+                Spacer(minLength: 0)
+                if compact {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 20) { localFilter; compactActions }
+                        VStack(alignment: .trailing, spacing: 8) { localFilter; compactActions }
+                    }
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            if !compact {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { playbackActions; Spacer(); localFilter }
+                    VStack(alignment: .leading, spacing: 10) { playbackActions; localFilter }
+                }
+            }
+            if mix.isEmpty {
+                if !store.preparingMix {
+                    Text(store.mixIsLocal ? "暂时没有可推荐的本地录音。" : "暂时没有可推荐的录音，试试其他常用歌本。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 320 : 330), spacing: 24)],
+                          alignment: .leading, spacing: 8) {
+                    ForEach(mix.prefix(compact ? 6 : mix.count)) { pick in
+                        RecommendationRow(pick: pick, queue: queue, compact: compact)
+                    }
+                }
+            }
+            if !compact && !store.hiddenIDs.isEmpty {
+                Button("恢复已隐藏的 \(store.hiddenIDs.count) 首诗歌") { store.restoreRecommendations() }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var compactActions: some View {
+        HStack(spacing: 16) {
+            refreshButton
+            Button("查看全部") { store.navigate(.recommendations) }
+        }
+        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(MusicStyle.accent).fixedSize()
+    }
+
+    private var refreshButton: some View {
+        Button { store.refreshRecommendations(replace: true) } label: {
+            Label("换一批", systemImage: "arrow.clockwise")
+        }.disabled(store.preparingMix)
+    }
+
+    private var playbackActions: some View {
+        HStack(spacing: 10) {
+            Button {
+                store.playSongs(store.recommendations.map(\.song), localOnly: store.mixIsLocal)
+            } label: {
+                Label("播放全部", systemImage: "play.fill")
+            }.buttonStyle(.bordered).disabled(store.recommendations.isEmpty)
+            refreshButton.buttonStyle(.bordered)
+        }.fixedSize()
+    }
+
+    private var localFilter: some View {
+        Toggle("只听本地", isOn: Binding(get: { store.mixIsLocal }, set: { store.localMixOnly = $0 }))
+            .toggleStyle(.switch).controlSize(.small).fixedSize()
+            .disabled(!store.automaticDownloads)
+            .help("只为新推荐和相似连播选择本机已有的音频")
+    }
+}
+
+private struct RecommendationRow: View {
+    @EnvironmentObject private var store: LibraryStore
+    let pick: SongRecommendation
+    let queue: [Hymn]
+    let compact: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        let song = pick.song
+        let liked = store.favorites.contains(song.id)
+        HStack(spacing: 4) {
+            Button {
+                store.select(song, play: true, queue: queue, localOnly: store.mixIsLocal)
+            } label: {
+                HStack(spacing: 12) {
+                    SongArtwork(song: song).frame(width: 52, height: 52)
+                        .overlay {
+                            if hovering {
+                                RoundedRectangle(cornerRadius: 5).fill(.black.opacity(0.36))
+                                Image(systemName: "play.fill").foregroundStyle(.white)
+                            }
+                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(song.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                        Text("\(song.book) · \(song.numberLabel)").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                        if !compact {
+                            Text(pick.reason).font(.system(size: 11)).foregroundStyle(MusicStyle.accent).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("播放\(song.name)，\(song.book)，\(pick.reason)")
+                .help("播放《\(song.name)》 · \(pick.reason)")
+            IconButton(symbol: liked ? "heart.fill" : "heart", help: liked ? "取消喜爱" : "加入喜爱",
+                       size: 13, active: liked) { store.toggleFavorite(song) }
+            Menu {
+                ListeningActions(song: song)
+                Divider()
+                Button("阅读歌谱") { store.read(song) }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 20, height: 30)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary)
+                .fixedSize().accessibilityLabel("\(song.name)的更多操作")
+        }
+        .padding(7)
+        .background(hovering ? Color.primary.opacity(0.055) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct ListeningActions: View {
+    @EnvironmentObject private var store: LibraryStore
+    let song: Hymn
+    var body: some View {
+        Button { store.versionSong = song } label: { Label("选歌谱与演唱版本…", systemImage: "square.stack") }
+        Button { store.playSimilar(to: song) } label: { Label("相似连播", systemImage: "dot.radiowaves.left.and.right") }
+        if store.player.song?.id != song.id {
+            Section {
+                Button { store.enqueue(song, next: true) } label: { Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                Button { store.enqueue(song, next: false) } label: { Label("加入队尾", systemImage: "text.append") }
+            }.disabled(!store.player.canPlay(song, localOnly: store.player.localQueue))
+        }
+        Button(store.hiddenIDs.contains(song.id) ? "恢复推荐这首歌" : "不再推荐这首歌") {
+            store.toggleRecommendation(song)
+        }
+    }
+}
+
+private struct AlbumTile: View {
+    @EnvironmentObject var store: LibraryStore
+    let album: HymnCollection
+    @State private var hovering = false
+
+    var body: some View {
+        Button { store.navigate(.album(album.id)) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                if let song = album.songs.first {
+                    SongArtwork(song: song, compact: false)
+                        .shadow(color: .black.opacity(hovering ? 0.2 : 0.08), radius: hovering ? 8 : 3, y: 2)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.08))
+                        }
+                    Text(album.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                    Text("\(song.book) · \(album.songs.count) 首")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel("专辑《\(album.title)》，\(album.songs.count) 首诗歌")
+    }
+}
+
+private struct TopicButton: View {
+    @EnvironmentObject var store: LibraryStore
+    let topic: HymnCollection
+
+    var body: some View {
+        Button { store.navigate(.topic(topic.id)) } label: {
+            HStack(spacing: 8) {
+                Text(topic.title).lineLimit(1)
+                Spacer(minLength: 0)
+                Text("\(topic.songs.count)").monospacedDigit().foregroundStyle(.secondary)
+            }
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(.primary.opacity(0.055), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("主题\(topic.title)，\(topic.songs.count) 首诗歌")
+    }
+}
+
+private struct DiscoveryPage: View {
+    @EnvironmentObject var store: LibraryStore
+
+    var body: some View {
+        if let database = store.database {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !database.albums.isEmpty {
+                        Text("专辑").font(.system(size: 28, weight: .bold))
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145, maximum: 200), spacing: 20)],
+                                  alignment: .leading, spacing: 24) {
+                            ForEach(database.albums) { album in AlbumTile(album: album) }
+                        }
+                    }
+                    if !database.topics.isEmpty {
+                        Text("主题").font(.system(size: 28, weight: .bold)).padding(.top, 8)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 14)], spacing: 12) {
+                            ForEach(database.topics) { topic in TopicButton(topic: topic) }
+                        }
+                    }
+                }.padding(34)
+            }
         }
     }
 }
@@ -338,19 +627,38 @@ struct BooksPage: View {
 
 struct SongListPage: View {
     @EnvironmentObject var store: LibraryStore
-    private var visibleSongs:[Hymn] {
-        guard store.combineTitles else {return store.songs}
-        var seen=Set<String>()
-        return store.songs.filter {song in
-            let title=song.name.applyingTransform(StringTransform("Traditional-Simplified"),reverse:false) ?? song.name
-            return seen.insert(title).inserted
+    private var visibleSongs: (songs: [Hymn], counts: [Int: Int]) {
+        guard store.combineTitles else { return (store.songs, [:]) }
+        let listing = store.listing
+        var songs = listing.first
+        if !store.search.isEmpty {
+            for (group, row) in listing.alternatives {
+                let song = listing.songs[row]
+                let preferred = store.player.preferredPairs[song.id]?.recording.id == song.id
+                if (preferred || !store.player.canPlay(songs[group])) && store.player.canPlay(song) {
+                    songs[group] = song
+                }
+            }
         }
+        return (songs, listing.counts)
     }
     var body: some View {
         ScrollView {
             LazyVStack(alignment:.leading,spacing:0,pinnedViews:[]) {
-                if let book = store.currentBook, store.search.isEmpty { bookHeader(book) }
-                else { listHeader }
+                if let collection = store.currentCollection, store.search.isEmpty {
+                    HStack(alignment: .bottom, spacing: 24) {
+                        if case .album = store.route, let first = collection.songs.first {
+                            SongArtwork(song: first, compact: false).frame(width: 156, height: 156)
+                                .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                        }
+                        collectionInfo(title: collection.title, count: collection.songs.count, songs: collection.songs)
+                    }.padding(.bottom, 28)
+                } else if let book = store.currentBook, store.search.isEmpty {
+                    HStack(alignment: .bottom, spacing: 27) {
+                        BookArtwork(name:book.name,id:book.id).frame(width:166,height:166).shadow(color:.black.opacity(0.12),radius:10,y:4)
+                        collectionInfo(title: book.name, count: book.count, songs: store.songs)
+                    }.padding(.bottom, 28)
+                } else { listHeader }
                 if store.songs.isEmpty && !store.loading {
                     EmptyLibrary(symbol:store.route == .favorites ? "heart" : "music.note",title:emptyTitle,detail:emptyDetail)
                         .padding(.vertical,50)
@@ -363,8 +671,9 @@ struct SongListPage: View {
                         Color.clear.frame(width:64,height:1)
                     }.font(.system(size:11)).foregroundStyle(.tertiary).padding(.horizontal,12).padding(.vertical,12)
                     Divider()
-                    ForEach(Array(visibleSongs.enumerated()),id:\.element.id) { index,song in
-                        SongRow(song:song,index:index,queue:store.songs)
+                    let visible = visibleSongs
+                    ForEach(Array(visible.songs.enumerated()),id:\.element.id) { index,song in
+                        SongRow(song:song,index:index,queue:visible.songs,versionCount:visible.counts[index] ?? 1)
                     }
                     if store.search.isEmpty && (store.route == .songs || store.currentBook != nil) && store.songs.count >= store.limit {
                         Button("显示更多诗歌") { store.limit += 500; store.reload() }.buttonStyle(.bordered).padding(.top,24).frame(maxWidth:.infinity)
@@ -389,29 +698,31 @@ struct SongListPage: View {
         case .favorites: return "把喜爱的诗歌，留在触手可及的地方。"
         case .downloads: return "\(store.downloads.count) 条诗歌有本地音频或歌谱，离线可用。"
         case .recent: return "接着上一次的旋律，继续赞美。"
+        case .history: return "按最近实际播放的时间排列。"
         default: return ""
         }
     }
     private var emptyTitle: String { !store.search.isEmpty ? "没有找到相关诗歌" : store.route == .favorites ? "留下你喜爱的诗歌" : "这里还没有诗歌" }
-    private var emptyDetail: String { !store.search.isEmpty ? "试试歌名、歌本名、编号或拼音首字母。" : store.route == .favorites ? "点按诗歌旁的爱心，就能在这里找到它。" : "你可以先浏览歌本，或在原诗歌本中下载资源后重新读取。" }
-    private func bookHeader(_ book: HymnBook) -> some View {
-        HStack(alignment:.bottom,spacing:27) {
-            BookArtwork(name:book.name,id:book.id).frame(width:166,height:166).shadow(color:.black.opacity(0.12),radius:10,y:4)
-            VStack(alignment:.leading,spacing:12) {
-                Text("歌本").font(.system(size:11,weight:.semibold)).foregroundStyle(MusicStyle.accent)
-                Text(book.name).font(.system(size:31,weight:.bold))
-                Text("\(book.count.formatted()) 首诗歌").font(.system(size:13)).foregroundStyle(.secondary)
-                HStack(spacing:10) {
-                    Button {
-                        let playable = store.songs.filter { store.database?.audioURL($0) != nil || (store.automaticDownloads && AudioDownloads.supports($0)) }
-                        if let first = playable.first { store.select(first,play:true,queue:playable) }
-                        else { store.message = "这个歌本暂时没有已下载的音频，可以先选择诗歌阅读。" }
-                    } label: { Label("播放",systemImage:"play.fill").frame(width:74) }.buttonStyle(.borderedProminent)
-                    Button { if let first = store.songs.first { store.read(first) } } label: { Label("阅读歌谱",systemImage:"book") }.buttonStyle(.bordered)
-                }.padding(.top,8)
-            }
-            Spacer()
-        }.padding(.bottom,28)
+    private var emptyDetail: String {
+        if !store.search.isEmpty { return "试试歌名、歌本、编号、拼音首字母、专辑、主题或演唱者。" }
+        if store.route == .history { return "听一首诗歌满 10 秒后，就会在这里看到它。" }
+        if store.route == .favorites { return "点按诗歌旁的爱心，就能在这里找到它。" }
+        return "你可以先浏览歌本，或在原诗歌本中下载资源后重新读取。"
+    }
+    private func collectionInfo(title: String, count: Int, songs: [Hymn]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(store.route.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(MusicStyle.accent)
+            Text(title).font(.system(size: 31, weight: .bold))
+            Text("\(count.formatted()) 首诗歌").font(.system(size: 13)).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Button { store.playSongs(songs) } label: {
+                    Label("播放", systemImage: "play.fill").frame(width: 74)
+                }.buttonStyle(.borderedProminent)
+                Button { if let first = songs.first { store.read(first) } } label: {
+                    Label("阅读歌谱", systemImage: "book")
+                }.buttonStyle(.bordered)
+            }.disabled(songs.isEmpty).padding(.top, 8)
+        }
     }
 }
 
@@ -420,8 +731,12 @@ struct SongRow: View {
     let song: Hymn
     let index: Int
     let queue: [Hymn]
+    var versionCount = 1
     @State private var hovering = false
     var body: some View {
+        let info = store.database?.metadata(song)
+        let details = [song.numberLabel, info?.artists.joined(separator: "、"), info?.album ?? song.category]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         HStack(spacing:10) {
             Button { store.select(song,play:true,queue:queue) } label: {
                 Group {
@@ -432,25 +747,44 @@ struct SongRow: View {
             }.buttonStyle(.plain).accessibilityLabel("播放\(song.name)")
             Button { store.read(song) } label: {
                 HStack(spacing:11) {
-                    BookArtwork(name:song.book,id:song.bookID,compact:true).frame(width:36,height:36)
+                    SongArtwork(song: song).frame(width:36,height:36)
                     VStack(alignment:.leading,spacing:4) {
                         Text(song.name).font(.system(size:13,weight:.medium)).lineLimit(1)
                             .foregroundStyle(store.selected?.id == song.id ? MusicStyle.accent : .primary)
-                        Text("\(song.numberLabel)\(song.category.isEmpty ? "" : " · " + song.category)").font(.system(size:10)).foregroundStyle(.secondary).lineLimit(1)
+                        Text(details).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength:0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("阅读\(song.name)，\(song.book)\(song.numberLabel)")
+            }.buttonStyle(.plain).accessibilityLabel("阅读\(song.name)，\(song.book)，\(details)")
+                .help(([details] + (info?.tags ?? [])).joined(separator: " · "))
             Text(song.book).font(.system(size:12)).foregroundStyle(.secondary).lineLimit(1).frame(width:140,alignment:.leading)
-            HStack(spacing:8) {
-                Image(systemName:"waveform").opacity(store.database?.audioURL(song) != nil ? 1 : 0.15).help(store.database?.audioURL(song) != nil ? "已有本地音频" : "尚无本地音频")
-                Image(systemName:"doc.richtext").opacity(store.database?.scoreURL(song) != nil ? 1 : 0.15).help(store.database?.scoreURL(song) != nil ? "已有本地歌谱" : "尚无本地歌谱")
-            }.font(.system(size:11)).foregroundStyle(.secondary).frame(width:60,alignment:.leading)
+            if versionCount > 1 {
+                Button("\(versionCount) 版") { store.versionSong = song }
+                    .controlSize(.small).frame(width:60,alignment:.leading)
+                    .help("列表中有 \(versionCount) 条同名记录，查看全部歌谱和演唱")
+            } else {
+                HStack(spacing:8) {
+                    Image(systemName:"waveform").opacity(store.database?.audioURL(song) != nil ? 1 : 0.15).help(store.database?.audioURL(song) != nil ? "已有本地音频" : "尚无本地音频")
+                    Image(systemName:"doc.richtext").opacity(store.database?.scoreURL(song) != nil ? 1 : 0.15).help(store.database?.scoreURL(song) != nil ? "已有本地歌谱" : "尚无本地歌谱")
+                }.font(.system(size:11)).foregroundStyle(.secondary).frame(width:60,alignment:.leading)
+            }
             IconButton(symbol:store.favorites.contains(song.id) ? "heart.fill" : "heart",help:store.favorites.contains(song.id) ? "取消喜爱" : "加入喜爱",size:13,active:store.favorites.contains(song.id)) { store.toggleFavorite(song) }
             Menu {
+                ListeningActions(song: song)
+                Divider()
                 Button("阅读歌谱") { store.read(song) }
                 Button("显示歌词") { store.read(song); store.detailMode = "歌词" }
                 Button(store.favorites.contains(song.id) ? "取消喜爱" : "加入喜爱") { store.toggleFavorite(song) }
+                if let id = info?.albumID, let album = store.database?.albums.first(where: { $0.id == id }) {
+                    Button("查看专辑《\(album.title)》") { store.navigate(.album(id)) }
+                }
+                if let tags = info?.tags, !tags.isEmpty {
+                    Menu("按主题浏览") {
+                        ForEach(tags, id: \.self) { tag in
+                            Button(tag) { store.navigate(.topic(tag)) }
+                        }
+                    }
+                }
                 if let url = store.database?.scoreURL(song) { Button("在访达中显示歌谱") { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
             } label: { Image(systemName:"ellipsis").frame(width:20,height:30) }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("\(song.name)的更多操作")
         }.padding(.horizontal,10).padding(.vertical,5)
@@ -479,12 +813,15 @@ struct ReaderView: View {
         if let song=store.selected {
             VStack(spacing:0) {
                 HStack(spacing:14) {
-                    BookArtwork(name:song.book,id:song.bookID,compact:true).frame(width:40,height:40)
+                    SongArtwork(song: song).frame(width:40,height:40)
                     VStack(alignment:.leading,spacing:4) {
                         Text(song.name).font(.system(size:22,weight:.bold)).lineLimit(1)
                         Text("\(song.book) · 第 \(song.numberLabel) 首").font(.system(size:12)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:8)
+                    if store.sameTitleVersions.count > 1 {
+                        Button("同名版本 · \(store.sameTitleVersions.count)") { store.versionSong = song }
+                    }
                     Picker("阅读模式",selection:$store.detailMode) {Text("歌谱").tag("歌谱"); Text("歌词").tag("歌词")}
                         .labelsHidden().pickerStyle(.segmented).frame(width:116)
                     IconButton(symbol:store.favorites.contains(song.id) ? "heart.fill" : "heart",help:"喜爱这首诗歌",active:store.favorites.contains(song.id)) {store.toggleFavorite(song)}
@@ -511,7 +848,7 @@ struct ReaderView: View {
                         ScoreCanvas(url:url,zoom:store.scoreZoom,enhanced:store.enhancedScore,fit:store.scoreFit,palette:store.scorePalette)
                             .id(url)
                         HStack(spacing:10) {
-                            Text((store.database?.assets.score(song) == url ? "导入 / 官网谱 · " : "原谱 · ")+ScoreImage.dimensions(url))
+                            Text(store.database?.assets.score(song) == url ? "导入 / 官网谱" : "原谱")
                                 .font(.system(size:10)).foregroundStyle(.secondary).lineLimit(1)
                             Spacer(minLength:4)
                             Picker("歌谱适配",selection:$store.scoreFit) {
@@ -545,6 +882,73 @@ struct ReaderView: View {
                 if store.detailMode == "歌谱" {store.downloadScore(automatic:true)}
             }
         }
+    }
+}
+
+private struct VersionBrowser: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    let song: Hymn
+    @ObservedObject var player: HymnPlayer
+    @State private var versions: [Hymn] = []
+    @State private var filter = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(song.versionTitle.base).font(.title2.bold()).lineLimit(1)
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text("同名诗歌的词曲可能不同。可按歌本和编号分别选谱、试听。")
+                .foregroundStyle(.secondary)
+            TextField("筛选歌本、编号、调号或演唱者", text: $filter)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(versions) { version in
+                        let artists = store.database?.metadata(version)?.artists.joined(separator: "、") ?? ""
+                        let label = version.versionLabel
+                        if filter.isEmpty || (label + artists).localizedStandardContains(filter) {
+                            HStack(spacing: 12) {
+                                SongArtwork(song: version).frame(width: 40, height: 40)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(label).font(.headline).lineLimit(1)
+                                    if !artists.isEmpty { Text(artists).font(.caption).lineLimit(1) }
+                                    if player.song?.id == version.id {
+                                        Text(player.backing ? "当前伴奏" : "当前演唱").foregroundStyle(MusicStyle.accent)
+                                    }
+                                }
+                                Spacer()
+                                let local = store.database?.scoreURL(version) != nil
+                                Button(store.selected?.id == version.id ? "当前谱" : (local ? "选谱" : "取谱")) {
+                                    store.chooseScore(version)
+                                    dismiss()
+                                }.disabled(!local && !store.canDownloadScore(version))
+                                recordingButton(version, backing: false)
+                                recordingButton(version, backing: true)
+                            }.padding(.vertical, 9)
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }.padding(22).frame(width: 610, height: 510)
+        .task(id: song.id) {
+            guard let db = store.database else { return }
+            let all = await Task.detached { [song] in db.sameTitle(song, includeKeyVariants: true) }.value
+            guard !Task.isCancelled else { return }
+            versions = [song] + all.filter { $0.id != song.id }
+        }
+    }
+
+    private func recordingButton(_ version: Hymn, backing: Bool) -> some View {
+        let local = store.database?.audioURL(version, backing: backing) != nil
+        let key = "\(version.id)-\(backing ? "backing" : "vocal")"
+        let online = player.automaticDownloads && !player.localQueue && AudioDownloads.supports(version, backing: backing)
+            && !player.unavailableRecordings.contains(key)
+        return Button(backing ? "伴奏" : "演唱") {
+            store.playVersion(version, backing: backing, among: versions)
+        }.disabled(!local && !online).help(local ? "播放本地录音" : (online ? "在线试听" : "暂无可用录音"))
     }
 }
 
@@ -585,6 +989,11 @@ struct ReaderVersionControls:View {
                         }.labelsHidden().pickerStyle(.menu).controlSize(.regular)
                     }
                 }.frame(minWidth:140,maxWidth:290,alignment:.leading)
+            }
+            if let pair = store.currentPair {
+                let saved = store.pairs.contains(pair)
+                Button(saved ? "取消常用" : "记住搭配") { store.togglePair(pair) }
+                    .help("歌谱 · \(pair.score.versionLabel)\n\(pair.backing ? "伴奏" : "演唱") · \(pair.recording.versionLabel)")
             }
         }
     }
@@ -628,6 +1037,7 @@ struct SyncedLyricsView: View {
     @EnvironmentObject var store: LibraryStore
     @ObservedObject var alignment: LyricAlignment
     @ObservedObject var player: HymnPlayer
+    @State private var activeLine: Int?
     var compact: Bool
     var body: some View {
         ScrollViewReader { proxy in
@@ -638,7 +1048,7 @@ struct SyncedLyricsView: View {
                     if let source = store.lyrics.source { Text(source).font(.system(size:11)).foregroundStyle(.secondary) }
                     ForEach(alignment.lines) { line in
                         if !line.text.isEmpty {
-                            let active = alignment.active(at:player.elapsed) == line.id
+                            let active = activeLine == line.id
                             Button { player.seek(line.start) } label: {
                                 Text(line.text).font(.system(size:compact ? 21 : store.lyricsSize+4,weight:active ? .bold : .semibold))
                                     .foregroundStyle(active ? Color.primary : Color.secondary.opacity(0.55))
@@ -670,7 +1080,12 @@ struct SyncedLyricsView: View {
         }
         .foregroundStyle((!compact ? store.scorePalette?.ink.color : nil) ?? .primary)
         .background((!compact ? store.scorePalette?.paper.color : nil) ?? .clear)
-        .onChange(of:alignment.active(at:player.elapsed)) { _,id in
+        .onReceive(player.timeline.$elapsed) { time in
+            let id = alignment.active(at: time)
+            if id != activeLine { activeLine = id }
+        }
+        .onChange(of: alignment.lines) { _, _ in activeLine = alignment.active(at: player.elapsed) }
+        .onChange(of:activeLine) { _,id in
             guard let id, player.isPlaying else { return }
             withAnimation(.easeOut(duration:0.35)) { proxy.scrollTo(id,anchor:.center) }
         }
@@ -700,29 +1115,70 @@ struct QueueView: View {
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
             HStack {
-                Text("待播列表").font(.system(size:17,weight:.semibold)); Spacer()
+                Text(player.radioTitle ?? "待播列表").font(.system(size:17,weight:.semibold)); Spacer()
                 IconButton(symbol:"xmark",help:"关闭待播列表",size:12) { store.showQueue = false }
             }.padding(20)
-            let queue = player.queue.filter { store.database?.audioURL($0) != nil }
-            if queue.isEmpty { EmptyLibrary(symbol:"list.bullet",title:"暂无待播诗歌",detail:"从已下载的诗歌开始播放。") }
+            if player.radioTitle != nil {
+                Button("结束电台，保留待播") { store.endRadio() }
+                    .padding(.horizontal, 20).padding(.bottom, 12)
+            }
+            if let current = player.song {
+                Button { store.playSimilar(to: current) } label: {
+                    Label("相似连播", systemImage: "dot.radiowaves.left.and.right")
+                }.padding(.horizontal, 20).padding(.bottom, 12).help("从《\(current.name)》开始相似连播")
+            }
+            if player.queue.isEmpty { EmptyLibrary(symbol:"list.bullet",title:"暂无待播诗歌",detail:"播放一首诗歌，或从歌曲菜单添加。") }
             ScrollView {
                 LazyVStack(spacing:2) {
-                    ForEach(queue) { song in
-                        Button { store.select(song,play:true,queue:queue) } label: {
-                            HStack(spacing:10) {
-                                BookArtwork(name:song.book,id:song.bookID,compact:true).frame(width:38,height:38)
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(song.name).font(.system(size:12,weight:.medium)).lineLimit(1)
-                                    Text(song.book).font(.system(size:10)).foregroundStyle(.secondary)
+                    ForEach(player.queue) { song in
+                        let current = player.song?.id == song.id
+                        let backing = current && player.backing
+                        let local = store.database?.audioURL(song, backing: backing) != nil
+                        let playable = local || player.canPlay(song, localOnly: player.localQueue)
+                        let availability = player.preloadingID == song.id ? "预加载" : (local ? "本地" : (playable ? "在线" : "暂无音频"))
+                        HStack(spacing: 0) {
+                            Button {
+                                if current { player.toggle() }
+                                else { player.select(song, play: true) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    SongArtwork(song: song).frame(width: 38, height: 38)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(song.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                        Text("\(song.book) · \(availability)")
+                                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                }.padding(10).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(!playable)
+                                .accessibilityLabel(current && player.isPlaying ? "暂停\(song.name)" : "播放\(song.name)")
+                            if current {
+                                Image(systemName:"waveform").foregroundStyle(MusicStyle.accent).frame(width: 32)
+                                    .accessibilityLabel("当前歌曲")
+                            } else {
+                                IconButton(symbol: "xmark", help: "从待播列表移除\(song.name)", size: 10) {
+                                    player.removeFromQueue(song)
                                 }
-                                Spacer()
-                                if player.song?.id == song.id { Image(systemName:"waveform").foregroundStyle(MusicStyle.accent) }
-                            }.padding(10).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                            }
+                        }
                     }
                 }.padding(.horizontal,10)
             }
         }
+    }
+}
+
+private struct PlaybackScrubber: View {
+    @ObservedObject var timeline: PlaybackTimeline
+    let seek: (Double) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(HymnPlayer.time(timeline.elapsed)).frame(width: 30, alignment: .trailing)
+            Slider(value: Binding(get: { timeline.elapsed }, set: seek), in: 0...max(timeline.duration, 1))
+                .controlSize(.mini).disabled(timeline.duration == 0).accessibilityLabel("播放进度")
+            Text(HymnPlayer.time(timeline.duration)).frame(width: 30, alignment: .leading)
+        }.font(.system(size: 9)).monospacedDigit().foregroundStyle(.secondary)
     }
 }
 
@@ -733,7 +1189,10 @@ struct PlayerBar: View {
         HStack(spacing:22) {
             HStack(spacing:13) {
                 Button { if store.selected != nil { store.showReader = true } } label: {
-                    BookArtwork(name:player.song?.book ?? "诗",id:player.song?.bookID ?? 47,compact:true).frame(width:52,height:52)
+                    Group {
+                        if let song = player.song { SongArtwork(song: song) }
+                        else { BookArtwork(name: "诗", id: 47, compact: true) }
+                    }.frame(width:52,height:52)
                 }.buttonStyle(.plain).help("打开当前诗歌")
                 VStack(alignment:.leading,spacing:6) {
                     Text(player.song?.name ?? "选择一首诗歌").font(.system(size:13,weight:.semibold)).lineLimit(1)
@@ -756,11 +1215,7 @@ struct PlayerBar: View {
                     IconButton(symbol:"forward.end.fill",help:"下一首",size:17) { player.skip(1) }
                     IconButton(symbol:player.repeatOne ? "repeat.1" : "repeat",help:"单曲循环",size:13,active:player.repeatOne) { player.repeatOne.toggle() }
                 }
-                HStack(spacing:8) {
-                    Text(HymnPlayer.time(player.elapsed)).frame(width:30,alignment:.trailing)
-                    Slider(value:Binding(get:{player.elapsed},set:{player.seek($0)}),in:0...max(player.duration,1)).controlSize(.mini).disabled(player.duration == 0).accessibilityLabel("播放进度")
-                    Text(HymnPlayer.time(player.duration)).frame(width:30,alignment:.leading)
-                }.font(.system(size:9)).monospacedDigit().foregroundStyle(.secondary)
+                PlaybackScrubber(timeline: player.timeline, seek: player.seek)
             }.frame(width:350)
             HStack(spacing:12) {
                 if let song=player.song {
@@ -784,6 +1239,8 @@ struct PlayerBar: View {
 
 struct SettingsPage: View {
     @EnvironmentObject var store: LibraryStore
+    @State private var cleanup: AudioCache.Cleanup?
+    @State private var confirmingCleanup = false
     var body: some View {
         ScrollView {
             VStack(alignment:.leading,spacing:30) {
@@ -799,36 +1256,25 @@ struct SettingsPage: View {
                     }
                 }
                 Divider()
-                VStack(alignment:.leading,spacing:18) {
-                    Text("我的离线歌本").font(.system(size:18,weight:.semibold))
-                    ForEach(store.featuredBooks) { book in
-                        let counts = store.resourceCounts(book)
-                        HStack(spacing:14) {
-                            BookArtwork(name:book.name,id:book.id,compact:true).frame(width:44,height:44)
-                            VStack(alignment:.leading,spacing:5) {
-                                Text(book.name).font(.system(size:14,weight:.medium))
-                                Text("\(book.count) 条诗歌 · \(counts.unique) 个原唱音频 ID").font(.system(size:11)).foregroundStyle(.secondary)
-                                Text("已关联本地音频 \(counts.audio) 条 · 本地歌谱 \(counts.score) 条").font(.system(size:11)).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("浏览") { store.navigate(.book(book.id)) }.buttonStyle(.bordered)
-                        }.padding(.vertical,5)
-                    }
-                    Text("点播放时缓存可用音频，阅读歌谱不会下载整首。小羊诗歌接入官网，赞美之泉与灵栖清泉使用原服务；缺失音源可导入本地文件。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
-                }
-                Divider()
+
                 VStack(alignment:.leading,spacing:16) {
                     Text("音频下载与空间").font(.system(size:18,weight:.semibold))
                     Toggle("播放时自动缓存可用的官网音频",isOn:$store.automaticDownloads).onChange(of:store.automaticDownloads) { _,value in
-                        store.player.automaticDownloads = value
                         UserDefaults.standard.set(value,forKey:"HymnalMusic.autoDownloads")
                     }
-                    Toggle("高码率音频使用 AAC 128 kbps 缓存",isOn:$store.compressAudio).onChange(of:store.compressAudio) { _,value in
-                        store.downloader.compress = value
-                        UserDefaults.standard.set(value,forKey:"HymnalMusic.compressAudio")
+                    Toggle("临近曲末时预加载下一首", isOn: $store.preloadNext)
+                        .disabled(!store.automaticDownloads)
+                    HStack {
+                        Text("新下载音质")
+                        Spacer()
+                        Picker("新下载音质", selection: $store.cacheQuality) {
+                            ForEach(CacheQuality.allCases, id: \.self) { quality in
+                                Text(quality.title).tag(quality)
+                            }
+                        }.labelsHidden().frame(width: 210)
                     }
-                    Text("AAC 为有损压缩，320 kbps 音频通常可减少约 60% 体积。已是 128 kbps 或更低的音频保留原文件。关闭此选项后，新下载的音频保存原版。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
-                    Text("音频边下载边缓冲播放，完整下载后再校验与压缩。同一官网音源共用文件，不同演唱版本分别保留。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
+                    Text("AAC 为有损压缩，仅用于新下载的高码率录音。低码率音频或压缩后更大的文件会保留原版。")
+                        .font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
                     if !store.downloader.status.isEmpty { Text(store.downloader.status).font(.system(size:12)).foregroundStyle(.secondary) }
                 }
                 Divider()
@@ -837,23 +1283,52 @@ struct SettingsPage: View {
                     HStack {
                         Text("自动音频缓存上限"); Spacer()
                         Picker("缓存上限",selection:$store.cacheLimitMB) {
+                            Text("100 MB").tag(100); Text("250 MB").tag(250)
                             Text("500 MB").tag(500); Text("1 GB").tag(1000); Text("2 GB").tag(2000); Text("5 GB").tag(5000)
                         }.labelsHidden().frame(width:140).onChange(of:store.cacheLimitMB) {_,value in store.updateCacheLimit(value)}
                     }
-                    Text("当前音频缓存："+ByteCountFormatter.string(fromByteCount:Int64(store.cacheBytes),countStyle:.file)).font(.system(size:12)).foregroundStyle(.secondary)
+                    HStack {
+                        Text("已用 " + ByteCountFormatter.string(fromByteCount: Int64(store.cacheBytes), countStyle: .file))
+                            .font(.system(size: 12)).foregroundStyle(.secondary)
+                        Spacer()
+                        if let cache = store.database?.audioCache {
+                            HStack {
+                                let limit = store.cacheLimitMB * 1_000_000
+                                if store.cacheBytes > limit {
+                                    Button("清理至上限…") {
+                                        cleanup = cache.cleanupPreview(to: limit)
+                                        confirmingCleanup = true
+                                    }
+                                }
+                                Button("清理全部缓存…") {
+                                    cleanup = cache.cleanupPreview()
+                                    confirmingCleanup = true
+                                }
+                            }
+                            .disabled(store.cacheBytes == 0)
+                            .alert(cleanup?.targetBytes == nil ? "清理全部可回收音频" : "按上限清理旧缓存",
+                                    isPresented: $confirmingCleanup, presenting: cleanup) { plan in
+                                if plan.count > 0 {
+                                    Button("清理", role: .destructive) { store.clearAudioCache(plan, from: cache) }
+                                }
+                                Button("取消", role: .cancel) {}
+                            } message: { plan in
+                                let size = ByteCountFormatter.string(fromByteCount: Int64(plan.bytes), countStyle: .file)
+                                let remaining = ByteCountFormatter.string(fromByteCount: Int64(plan.remainingBytes), countStyle: .file)
+                                let aboveLimit = plan.targetBytes.map { plan.remainingBytes > $0 } ?? false
+                                Text("可清理 \(plan.count) 个文件，释放 \(size)，预计剩余 \(remaining)。正在播放和离线保留的录音会保留。"
+                                     + (aboveLimit ? "受保护的录音已超出上限。" : "")
+                                     + "再次收听已清理的录音需要联网。")
+                            }
+                        }
+                    }
                     HStack {
                         Text("当前录音").font(.system(size:12))
                         Spacer()
                         let track=store.player.song.flatMap {store.database?.audioCache.track($0,backing:store.player.backing)}
                         Button(track?.keepOffline == true ? "取消离线保留" : "保留离线") {store.pinCurrentAudio()}.disabled(track == nil)
                     }
-                    Text("新下载超出上限时，回收最久未使用的自动缓存；正在播放、离线保留与手动导入的文件会保留。调低上限不会立即删除文件。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
-                    Text("这里仅统计自动音频缓存。原曲库、歌谱、手动导入与历史实验模型分别存放。").font(.system(size:11)).foregroundStyle(.secondary)
-                }
-                Divider()
-                VStack(alignment:.leading,spacing:12) {
-                    Text("歌谱阅读").font(.system(size:18,weight:.semibold))
-                    Text("使用原谱阅读，不运行歌词识别或时间轴对齐。可导入高清图片 / PDF，小羊诗歌可下载官网 PDF。图片清晰化只改善显示，不重写音符；保留原图切换。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
+                    Text("下载超限时，自动清理最久未听的缓存。当前播放、离线保留和手动导入的录音会保留。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
                 }
                 Divider()
                 VStack(alignment:.leading,spacing:18) {
@@ -868,12 +1343,8 @@ struct SettingsPage: View {
                     Text("资料库以只读方式连接。新版收藏与浏览记录独立保存在本机。").font(.system(size:12)).foregroundStyle(.secondary)
                 }
                 Divider()
-                VStack(alignment:.leading,spacing:12) {
-                    Text("关于这个版本").font(.system(size:18,weight:.semibold))
-                    Text("诗歌本 · Music  0.7.2").font(.system(size:13,weight:.medium))
-                    Text("以 Apple Music 的布局重新组织听歌与读谱体验。支持本地歌本、搜索、歌词、歌谱、音频播放与独立收藏。").font(.system(size:13)).foregroundStyle(.secondary).lineSpacing(5)
-                    Text("小羊诗歌从官网下载；赞美之泉、灵栖清泉按原库录音 ID 从诗歌本服务获取。支持边下边播、空间受限的缓存、官网 PDF 与本地音频／歌谱导入。").font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(4)
-                }
+                Text("诗歌本 · Music  \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
+                    .font(.system(size:12)).foregroundStyle(.secondary)
             }.frame(maxWidth:680,alignment:.leading).padding(34).frame(maxWidth:.infinity,alignment:.leading)
         }
     }

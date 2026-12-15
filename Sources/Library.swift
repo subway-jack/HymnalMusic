@@ -12,7 +12,26 @@ struct HymnMetadata {
     var tags: [String] { fields["tags"] as? [String] ?? [] }
     var artists: [String] { fields["artists"] as? [String] ?? [] }
     var album: String? { fields["album"] as? String }
+    var albumID: String? { fields["album_id"] as? String }
     func value(_ key:String) -> Any? { fields[key] }
+}
+
+struct HymnCollection: Identifiable {
+    let id: String
+    let title: String
+    var songs: [Hymn] = []
+}
+
+struct HymnCover: Hashable {
+    let url: URL
+    let sha256: String
+
+    func verifiedData() -> Data? {
+        guard let properties = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
+              properties.isSymbolicLink != true, let data = try? Data(contentsOf: url),
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == sha256 else { return nil }
+        return data
+    }
 }
 
 struct HymnBook: Identifiable, Hashable {
@@ -33,6 +52,20 @@ struct Hymn: Identifiable, Hashable, Codable {
     let vocalID: Int
     let backingID: Int
     var numberLabel: String { "\(number)\(variant)" }
+
+    // Only a final, explicit key annotation is a version hint. Other
+    // parentheticals (including different lyrics or movements) stay intact.
+    var versionTitle: (base: String, key: String?) {
+        guard name.hasSuffix("）") || name.hasSuffix(")"),
+              let range = name.range(of: #"[（(][A-G][b♭#♯]?原?[调調][）)]$"#, options: .regularExpression),
+              range.lowerBound != name.startIndex else { return (name, nil) }
+        let base = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+        return (base, String(name[range].dropFirst().dropLast()))
+    }
+
+    var versionLabel: String {
+        [book, numberLabel, versionTitle.key].compactMap { $0 }.joined(separator: " · ")
+    }
 }
 
 struct Lyrics {
@@ -58,6 +91,11 @@ final class HymnDatabase: @unchecked Sendable {
     private var offline: OpaquePointer?
     private var personal: OpaquePointer?
     private var metadataEntries: [String:[String:Any]] = [:]
+    private(set) var albums: [HymnCollection] = []
+    private(set) var topics: [HymnCollection] = []
+    private var searchIndex: [(song: Hymn, terms: String)] = []
+    private var initialsByLetter: [String: [(id: Int, initials: String)]] = [:]
+    private(set) var covers: [Int: HymnCover] = [:]
     private let lock = NSRecursiveLock()
     private(set) var audio: [Int: URL] = [:]
     private(set) var scores: [String: [Int: [URL]]] = [:]
@@ -73,7 +111,10 @@ final class HymnDatabase: @unchecked Sendable {
             if let data = try? Data(contentsOf:root.appendingPathComponent("Metadata/manifest.json")),
                let document = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
                document["schema_version"] as? Int == 1,
-               let entities = document["entities"] as? [String:[String:Any]] { metadataEntries=entities }
+               let entities = document["entities"] as? [String:[String:Any]] {
+                metadataEntries = entities
+                indexMetadata()
+            }
             scanResources()
         } catch {
             if let catalog { sqlite3_close(catalog) }
@@ -100,17 +141,24 @@ final class HymnDatabase: @unchecked Sendable {
         return pointer
     }
 
-    private func query(_ db: OpaquePointer?, _ sql: String, _ args: [String] = []) -> [[String]] {
+    private func forEachRow(_ db: OpaquePointer?, _ sql: String, _ args: [String], read: (OpaquePointer) -> Void) {
         lock.lock(); defer { lock.unlock() }
-        guard let db else { return [] }
+        guard let db, !Task.isCancelled else { return }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return }
         defer { sqlite3_finalize(statement) }
         for (index, value) in args.enumerated() {
             _ = value.withCString { sqlite3_bind_text(statement, Int32(index + 1), $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
         }
-        var result: [[String]] = []
         while sqlite3_step(statement) == SQLITE_ROW {
+            if Task.isCancelled { return }
+            read(statement)
+        }
+    }
+
+    private func query(_ db: OpaquePointer?, _ sql: String, _ args: [String] = []) -> [[String]] {
+        var result: [[String]] = []
+        forEachRow(db, sql, args) { statement in
             result.append((0..<sqlite3_column_count(statement)).map { column in
                 sqlite3_column_text(statement, column).map { String(cString: $0) } ?? ""
             })
@@ -184,11 +232,119 @@ final class HymnDatabase: @unchecked Sendable {
         return hymns(query(catalog, "SELECT \(columns) FROM Image i JOIN Book b ON b.id=i.bookid\(whereSQL) ORDER BY b.id,i.no,i.mt LIMIT \(max(1,limit))", args))
     }
 
+    private static func searchKey(_ text: String) -> String {
+        let simplified = text.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? text
+        return simplified.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+    }
+
+    // Keep the discovery pool small in memory. Resolve selected IDs through
+    // songs(ids:) so provider and version checks still use the catalog reader.
+    func discoveryIDs(terms: [String]) -> [Int: [Int]] {
+        var sql = "SELECT bookid,id FROM Image WHERE gid>0 AND gid<2147483647"
+        if !terms.isEmpty {
+            sql += " AND (" + terms.map { _ in "instr(n,?)>0" }.joined(separator: " OR ") + ")"
+        }
+        var result: [Int: [Int]] = [:]
+        forEachRow(catalog, sql, terms) { row in
+            let book = Int(sqlite3_column_int64(row, 0))
+            let id = Int(sqlite3_column_int64(row, 1))
+            result[book, default: []].append(id)
+        }
+        return result
+    }
+
+    private func indexMetadata() {
+        let ids = metadataEntries.compactMap { key, entry -> Int? in
+            guard key.hasPrefix("song:"), let fields = entry["fields"] as? [String: Any],
+                  fields["album"] != nil || fields["tags"] != nil || fields["artists"] != nil || entry["cover"] != nil
+            else { return nil }
+            return Int(key.dropFirst(5))
+        }
+        var byAlbum: [String: HymnCollection] = [:]
+        var byTopic: [String: HymnCollection] = [:]
+        for song in songs(ids: ids, limit: ids.count) {
+            guard let info = metadata(song) else { continue }
+            if let cover = info.cover, let name = cover["filename"] as? String,
+               !name.isEmpty, (name as NSString).lastPathComponent == name,
+               let hash = cover["sha256"] as? String {
+                let url = root.appendingPathComponent("Metadata/Covers").appendingPathComponent(name)
+                covers[song.id] = HymnCover(url: url, sha256: hash)
+            }
+            // A shared name or catalog category alone never establishes album membership.
+            if let id = info.albumID, id.hasPrefix("album:"), let title = info.album, !title.isEmpty {
+                byAlbum[id, default: HymnCollection(id: id, title: title)].songs.append(song)
+            }
+            for tag in Set(info.tags) where !tag.isEmpty {
+                byTopic[tag, default: HymnCollection(id: tag, title: tag)].songs.append(song)
+            }
+            let fields = [info.album].compactMap { $0 } + info.artists + info.tags
+            if !fields.isEmpty {
+                searchIndex.append((song, Self.searchKey(fields.joined(separator: "\n"))))
+            }
+        }
+        albums = byAlbum.values.sorted { $0.id < $1.id }
+        topics = byTopic.values.sorted { left, right in
+            if left.songs.count != right.songs.count { return left.songs.count > right.songs.count }
+            return left.title.localizedStandardCompare(right.title) == .orderedAscending
+        }
+    }
+
+    // Image.firstletter stores only the first letter of the whole title.
+    // Transliterate each distinct Han character once per requested letter.
+    private func initialMatches(_ term: String, limit: Int) -> [Hymn] {
+        guard term.count > 1, term.allSatisfy({ $0.isASCII && $0.isLetter }) else { return [] }
+        let first = String(term.prefix(1)).uppercased()
+        lock.lock()
+        let cached = initialsByLetter[first]
+        lock.unlock()
+        let entries: [(id: Int, initials: String)]
+        if let cached {
+            entries = cached
+        } else {
+            let rows = query(catalog, "SELECT id,n FROM Image WHERE firstletter=? ORDER BY bookid,no,mt", [first])
+            guard !Task.isCancelled else { return [] }
+            let characters = Set(rows.flatMap { $0[1].filter { !$0.isASCII && $0.isLetter } })
+            let input = characters.map(String.init).joined(separator: "\n")
+            let latin = input.applyingTransform(.toLatin, reverse: false) ?? input
+            let lines = latin.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+                .components(separatedBy: "\n")
+            var lookup: [Character: Character] = [:]
+            for (character, syllable) in zip(characters, lines) {
+                if let letter = syllable.first, letter.isASCII && letter.isLetter { lookup[character] = letter }
+            }
+            entries = rows.compactMap { row in
+                guard let id = Int(row[0]) else { return nil }
+                let letters = row[1].compactMap { lookup[$0] }
+                guard !letters.isEmpty else { return nil }
+                return (id, first.lowercased() + String(letters.dropFirst()))
+            }
+            guard !Task.isCancelled else { return [] }
+            lock.lock()
+            initialsByLetter[first] = entries
+            lock.unlock()
+        }
+        let ids = entries.lazy.filter { $0.initials.hasPrefix(term) }.prefix(limit).map(\.id)
+        return songs(ids: Array(ids), limit: limit)
+    }
+
+    /// Bring version-specific matches into view even when hundreds of titles match the same word.
+    func searchSongs(_ query: String, limit: Int = 250) -> [Hymn] {
+        guard limit > 0 else { return [] }
+        let key = Self.searchKey(query)
+        let matches = searchIndex.filter { $0.terms.contains(key) }.map(\.song)
+        let catalog = songs(search: query, limit: limit)
+        guard !Task.isCancelled else { return [] }
+        let initials = initialMatches(key, limit: limit)
+        var seen = Set<Int>()
+        return Array((matches + catalog + initials).filter { seen.insert($0.id).inserted }.prefix(limit))
+    }
+
     func recent() -> [Hymn] {
         let records = query(personal, "SELECT bn,no,COALESCE(mt,'') FROM History ORDER BY id DESC LIMIT 60")
         var result: [Hymn] = []; var seen = Set<Int>()
+        // Look up the small book table first so SQLite can seek by (bookid, no).
         for r in records {
-            let found = hymns(query(catalog, "SELECT \(columns) FROM Image i JOIN Book b ON b.id=i.bookid WHERE b.name=? AND i.no=? AND COALESCE(i.mt,'')=? LIMIT 1", r))
+            let found = hymns(query(catalog, "SELECT \(columns) FROM Book b CROSS JOIN Image i ON i.bookid=b.id WHERE b.name=? AND i.no=? AND COALESCE(i.mt,'')=? LIMIT 1", r))
             if let hymn = found.first, seen.insert(hymn.id).inserted { result.append(hymn) }
         }
         return result
@@ -207,17 +363,30 @@ final class HymnDatabase: @unchecked Sendable {
         for book in scoreBooks {
             let numbers = (scores[book] ?? [:]).keys.map(String.init)
             guard !numbers.isEmpty else { continue }
-            rows += hymns(query(catalog, "SELECT \(columns) FROM Image i JOIN Book b ON b.id=i.bookid WHERE b.name=? AND i.no IN (\(numbers.map { _ in "?" }.joined(separator: ",")))", [book] + numbers))
+            rows += hymns(query(catalog, "SELECT \(columns) FROM Book b CROSS JOIN Image i ON i.bookid=b.id WHERE b.name=? AND i.no IN (\(numbers.map { _ in "?" }.joined(separator: ",")))", [book] + numbers))
         }
         var seen = Set<Int>()
         return rows.filter { seen.insert($0.id).inserted && (audioURL($0) != nil || scoreURL($0) != nil) }.sorted { $0.book == $1.book ? $0.number < $1.number : $0.book < $1.book }
+    }
+
+    /// Only text attached to this exact catalog ID can be used to compare recordings.
+    func indexedLyrics(ids: [Int]) -> [Int: String] {
+        var result: [Int: String] = [:]
+        for offset in stride(from: 0, to: ids.count, by: 500) {
+            let batch = ids[offset..<min(offset + 500, ids.count)]
+            let marks = batch.map { _ in "?" }.joined(separator: ",")
+            for row in query(offline, "SELECT id,content FROM words WHERE id IN (\(marks))", batch.map(String.init)) {
+                if let id = Int(row[0]), !row[1].isEmpty { result[id] = row[1] }
+            }
+        }
+        return result
     }
 
     func lyrics(_ song: Hymn) -> Lyrics {
         let original = query(offline, "SELECT content FROM words WHERE id=? LIMIT 1", [String(song.id)]).first?.first ?? ""
         if !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return Lyrics(text: original, source: nil) }
         // Same-title versions are explicitly labelled; they are never silently treated as exact lyrics.
-        for other in songs(search: song.name, limit: 80) where other.name == song.name && other.id != song.id {
+        for other in sameTitle(song) where other.name == song.name && other.id != song.id {
             let text = query(offline, "SELECT content FROM words WHERE id=? LIMIT 1", [String(other.id)]).first?.first ?? ""
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return Lyrics(text: text, source: "同名版本歌词 · \(other.book) \(other.numberLabel)，请核对歌谱") }
         }
@@ -248,32 +417,45 @@ final class HymnDatabase: @unchecked Sendable {
         let prefix = song.numberLabel + " "
         return files.first { $0.lastPathComponent.hasPrefix(prefix) } ?? (song.variant.isEmpty ? files.first { $0.lastPathComponent.hasPrefix("\(song.number) ") } : nil)
     }
-    func sameTitle(_ song:Hymn) -> [Hymn] {
-        let simple=song.name.applyingTransform(StringTransform("Traditional-Simplified"),reverse:false) ?? song.name
-        let traditional=song.name.applyingTransform(StringTransform("Simplified-Traditional"),reverse:false) ?? song.name
-        return hymns(query(catalog,"SELECT \(columns) FROM Image i JOIN Book b ON b.id=i.bookid WHERE i.n IN (?,?,?) ORDER BY b.id,i.no,i.mt",[song.name,simple,traditional]))
+    func sameTitle(_ song: Hymn, includeKeyVariants: Bool = false) -> [Hymn] {
+        let title = includeKeyVariants ? song.versionTitle.base : song.name
+        let simple = title.applyingTransform(.init("Traditional-Simplified"), reverse: false) ?? title
+        let traditional = title.applyingTransform(.init("Simplified-Traditional"), reverse: false) ?? title
+        let names = Set([title, simple, traditional])
+        var arguments: [String] = []
+        var predicates: [String] = []
+        if includeKeyVariants {
+            // Use the title index for prefixes, then validate the exact base below.
+            for name in names {
+                predicates.append("(i.n >= ? AND i.n < ?)")
+                arguments += [name, name + "\u{10FFFF}"]
+            }
+        } else {
+            arguments = Array(names)
+            predicates = ["i.n IN (\(arguments.map { _ in "?" }.joined(separator: ",")))"]
+        }
+        let sql = "SELECT \(columns) FROM Image i JOIN Book b ON b.id=i.bookid WHERE \(predicates.joined(separator: " OR ")) ORDER BY b.id,i.no,i.mt"
+        let results = hymns(query(catalog, sql, arguments))
+        return includeKeyVariants ? results.filter { names.contains($0.versionTitle.base) } : results
     }
 
     func metadata(_ song:Hymn) -> HymnMetadata? {
         guard let entry=metadataEntries["song:\(song.id)"],
               let fields=entry["fields"] as? [String:Any] else {return nil}
+        if let book = fields["catalog_book"] as? String, book != song.book { return nil }
+        if let number = Self.metadataInteger(fields["catalog_number"]), number != song.number { return nil }
         return HymnMetadata(fields:fields,provenance:entry["provenance"] as? [String:Any] ?? [:],
                             conflicts:entry["conflicts"] as? [String:Any] ?? [:],cover:entry["cover"] as? [String:Any])
     }
 
     func coverURL(_ song:Hymn) -> URL? {
-        guard let cover=metadata(song)?.cover,let filename=cover["filename"] as? String,
-              !filename.isEmpty,(filename as NSString).lastPathComponent == filename,
-              let expected=cover["sha256"] as? String else {return nil}
-        let url=root.appendingPathComponent("Metadata/Covers").appendingPathComponent(filename)
-        guard let properties=try? url.resourceValues(forKeys:[.isSymbolicLinkKey]),properties.isSymbolicLink != true,
-              let data=try? Data(contentsOf:url),
-              SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined() == expected else {return nil}
-        return url
+        guard let cover = covers[song.id], cover.verifiedData() != nil else { return nil }
+        return cover.url
     }
 
     private func scanResources() {
-        let resources = root.appendingPathComponent("诗歌本")
+        // Directory enumeration skips a symlink used as its starting point.
+        let resources = root.appendingPathComponent("诗歌本").resolvingSymlinksInPath()
         let regex = try! NSRegularExpression(pattern: "^(\\d+)[a-z]*\\s")
         guard let iterator = FileManager.default.enumerator(at: resources, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return }
         for case let url as URL in iterator {

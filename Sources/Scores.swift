@@ -58,7 +58,7 @@ final class LocalAssets: @unchecked Sendable {
         return target
     }
     func importAudio(_ source:URL,song:Hymn,backing:Bool) throws {
-        _ = try AudioStorage.prepare(source,directory:root,compress:false)
+        _ = try AudioStorage.prepare(source,directory:root,quality:.original)
         _ = try store(source,song:song,kind:"audio",key:"audio-\(song.id)-\(backing)")
     }
     func importScore(_ source:URL,song:Hymn,original:Bool=false) throws {
@@ -132,7 +132,7 @@ struct ReaderScoreVersion:Identifiable {
     let url:URL
     let original:Bool
     var id:String {"\(song.id)-\(original ? "original" : "imported")"}
-    var title:String {"\(song.book) · \(song.numberLabel) · \(original ? "原谱" : "导入 / 官网谱")"}
+    var title:String {"\(song.versionLabel) · \(original ? "原谱" : "导入 / 官网谱")"}
 }
 
 struct ReaderRecordingVersion:Identifiable {
@@ -140,29 +140,50 @@ struct ReaderRecordingVersion:Identifiable {
     let backing:Bool
     let local:Bool
     var id:String {"\(song.id)-\(backing ? "backing" : "vocal")"}
-    var title:String {"\(song.book) · \(song.numberLabel) · \(backing ? "伴奏" : "演唱")\(local ? "（本地）" : "")"}
+    var title:String {"\(song.versionLabel) · \(backing ? "伴奏" : "演唱")\(local ? "（本地）" : "")"}
 }
 
 enum ScoreImage {
     private static let colorSpace=CGColorSpace(name:CGColorSpace.sRGB)!
-    private static let context=CIContext(options:[.workingColorSpace:colorSpace,.outputColorSpace:colorSpace])
-    static func dimensions(_ url:URL) -> String {
-        if url.pathExtension.lowercased() == "pdf" {return "PDF · \(PDFDocument(url:url)?.pageCount ?? 0) 页"}
-        guard let source=CGImageSourceCreateWithURL(url as CFURL,nil),let info=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],let width=info[kCGImagePropertyPixelWidth] as? Int,let height=info[kCGImagePropertyPixelHeight] as? Int else {return "原始歌谱"}
-        return "\(width) × \(height) 像素"
+    private static let context=CIContext(options:[.workingColorSpace:colorSpace,.outputColorSpace:colorSpace,.cacheIntermediates:false])
+
+    // Decode oversized scans directly at reading resolution, with a pixel budget for zoomed pages.
+    private static func scaledImage(_ url: URL, maxEdge: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let edge = max(width, height)
+        let budget = sqrt(12_000_000 / max(1, Double(width) * Double(height)))
+        let limit = min(maxEdge, Int(Double(edge) * min(1, budget)))
+        guard edge > limit else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: limit,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
     /// Conservative, deterministic resampling; it never reconstructs notes or lyrics.
-    static func render(_ url:URL,enhanced:Bool,palette:ScorePalette?=nil) -> NSImage? {
-        guard enhanced || palette != nil else {return NSImage(contentsOf:url)}
-        guard let input=CIImage(contentsOf:url) else {return nil}
-        var filtered=input
+    static func render(_ url:URL,enhanced:Bool,palette:ScorePalette?=nil,maxEdge:Int?=nil) -> NSImage? {
+        let scan = maxEdge.flatMap { scaledImage(url, maxEdge: $0) }
+        func original() -> NSImage? {
+            guard let scan else { return NSImage(contentsOf:url) }
+            return NSImage(cgImage:scan,size:NSSize(width:scan.width,height:scan.height))
+        }
+        guard enhanced || palette != nil else { return original() }
+        guard var filtered = scan.map({ CIImage(cgImage:$0) }) ?? CIImage(contentsOf:url) else { return nil }
         if enhanced {
-            let scale=min(2,max(1,2200/input.extent.width))
-            filtered=input.applyingFilter("CILanczosScaleTransform",parameters:[kCIInputScaleKey:scale,kCIInputAspectRatioKey:1])
-                .applyingFilter("CIUnsharpMask",parameters:[kCIInputRadiusKey:0.7,kCIInputIntensityKey:0.35])
+            let size = filtered.extent.size
+            let scale = min(2, 2200 / size.width, sqrt(12_000_000 / (size.width * size.height)))
+            if scan == nil && scale > 1 {
+                filtered = filtered.applyingFilter("CILanczosScaleTransform",parameters:[kCIInputScaleKey:scale,kCIInputAspectRatioKey:1])
+            }
+            filtered = filtered.applyingFilter("CIUnsharpMask",parameters:[kCIInputRadiusKey:0.7,kCIInputIntensityKey:0.35])
         }
         if let palette {filtered=recolor(filtered,palette:palette)}
-        guard let image=context.createCGImage(filtered,from:filtered.extent) else {return NSImage(contentsOf:url)}
+        guard let image=context.createCGImage(filtered,from:filtered.extent) else {return original()}
         return NSImage(cgImage:image,size:NSSize(width:image.width,height:image.height))
     }
 
@@ -236,14 +257,12 @@ struct ScorePDFView:View {
     var zoom:Double
     var fit:ScoreFit = .page
     var palette:ScorePalette? = nil
-    @State private var pages:[PDFPage]=[]
     @State private var document:PDFDocument?
     @State private var pageIndex=0
     var body:some View {
         VStack(spacing:0) {
             GeometryReader {geometry in
-                if pages.indices.contains(pageIndex) {
-                    let page=pages[pageIndex]
+                if let page = document?.page(at:pageIndex) {
                     let size=ScoreLayout.size(page:page.bounds(for:.mediaBox).size,viewport:geometry.size,fit:fit,zoom:zoom)
                     ScrollView([.vertical,.horizontal]) {
                         ScorePDFPage(page:page,palette:palette).frame(width:size.width,height:size.height)
@@ -252,18 +271,17 @@ struct ScorePDFView:View {
                     }
                 } else {ProgressView("正在读取歌谱…").frame(maxWidth:.infinity,maxHeight:.infinity)}
             }
-            if pages.count > 1 {
+            if let document, document.pageCount > 1 {
                 HStack(spacing:18) {
                     Button {pageIndex -= 1} label: {Image(systemName:"chevron.left")}.disabled(pageIndex == 0).accessibilityLabel("上一页歌谱")
-                    Text("第 \(pageIndex+1) / \(pages.count) 页").monospacedDigit()
-                    Button {pageIndex += 1} label: {Image(systemName:"chevron.right")}.disabled(pageIndex == pages.count-1).accessibilityLabel("下一页歌谱")
+                    Text("第 \(pageIndex+1) / \(document.pageCount) 页").monospacedDigit()
+                    Button {pageIndex += 1} label: {Image(systemName:"chevron.right")}.disabled(pageIndex == document.pageCount-1).accessibilityLabel("下一页歌谱")
                 }.font(.system(size:12)).controlSize(.small).padding(8)
                     .foregroundStyle(palette?.ink.color ?? .primary)
             }
         }.task(id:url) {
             guard let document=PDFDocument(url:url) else {return}
             self.document=document
-            pages=(0..<document.pageCount).compactMap {document.page(at:$0)}
             pageIndex=0
         }
     }
@@ -276,6 +294,7 @@ struct ScoreCanvas:View {
     var fit:ScoreFit = .page
     var palette:ScorePalette? = nil
     @State private var image:NSImage?
+    private var maxEdge: Int { zoom > 1 || fit != .page ? 6144 : 2560 }
     var body:some View {
         Group {
             if url.pathExtension.lowercased() == "pdf" {ScorePDFView(url:url,zoom:zoom,fit:fit,palette:palette)}
@@ -291,11 +310,13 @@ struct ScoreCanvas:View {
                 }
             } else {ProgressView("正在读取歌谱…").frame(maxWidth:.infinity,maxHeight:.infinity)}
         }.background(palette?.paper.color ?? Color.primary.opacity(0.035))
-        .task(id:RenderKey(url:url,enhanced:enhanced,palette:palette)) {
+        .task(id:RenderKey(url:url,enhanced:enhanced,palette:palette,maxEdge:maxEdge)) {
             guard url.pathExtension.lowercased() != "pdf" else {return}
-            let rendered=await Task.detached(priority:.userInitiated) {ScoreImage.render(url,enhanced:enhanced,palette:palette)}.value
+            let rendered=await Task.detached(priority:.userInitiated) { [maxEdge] in
+                ScoreImage.render(url,enhanced:enhanced,palette:palette,maxEdge:maxEdge)
+            }.value
             guard !Task.isCancelled else {return}; image=rendered
         }
     }
-    private struct RenderKey:Hashable {let url:URL;let enhanced:Bool;let palette:ScorePalette?}
+    private struct RenderKey:Hashable {let url:URL;let enhanced:Bool;let palette:ScorePalette?;let maxEdge:Int}
 }

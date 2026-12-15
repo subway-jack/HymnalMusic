@@ -16,6 +16,8 @@
 
 `metadata` 只处理元数据和封面；不会重新下载音频/歌谱。`--offline` 读取已缓存的网页与本地编辑文件。没有缓存的网页或封面会报告待补齐，不伪造完成。默认 `run` 顺序执行扫描、音频/歌谱、元数据、封面和报告。
 
+`./automate.sh run --stages audio` 会核对小羊诗歌的歌曲 ID、歌本、编号与官网页面，匹配成功就复用已有的永久 MP3 链接。缺少所需原唱或伴奏链接时会重新解析。单曲补下载会保留其余歌曲的资源索引。链接失效时加 `--retry-errors` 可跳过音源索引，按常规网页缓存规则重新解析。
+
 ## 身份和数据层
 
 歌曲版本使用 `song:<原库 Image.id>`；专辑使用来源限定的 `album:lamb:<product id>`。同名分组独立于实体身份。官方明确指出的歌曲到专辑关系可以共享封面，不能据同名自动关联。
@@ -32,7 +34,7 @@
 
 来源观察保存在 Automation/state.sqlite3 的 `metadata_observations` 表。相同输入哈希和提取器版本不重复替换观察。manifest 内容未变化时不改写文件。字段来源包括 provider、source、input_digest、extractor、confidence；当前自动提取只记录原页面明确提供的值。
 
-原生读取接口为 `HymnDatabase.metadata(_:)` 和 `coverURL(_:)`。前者保留任意扩展字段，后者校验文件身份与内容哈希。这轮不改变界面中的封面/标签展示布局。
+原生读取接口为 `HymnDatabase.metadata(_:)` 和 `coverURL(_:)`。前者保留任意扩展字段，后者校验文件身份与内容哈希。应用启动时按歌曲 ID 读取 manifest，按明确的 `album_id` 和主题建立浏览列表，并把专辑名、主题和演唱者加入搜索。
 
 ## 字段与人工修订
 

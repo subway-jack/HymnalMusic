@@ -1,0 +1,27 @@
+plugins {
+    id "com.android.application" version "8.5.2"
+}
+
+android {
+    namespace "local.hymnal.music"
+    compileSdk 34
+    defaultConfig {
+        applicationId "local.hymnal.music"
+        minSdk 26
+        targetSdk 34
+        versionCode 3
+        versionName "0.3.0"
+    }
+    sourceSets.main {
+        assets.srcDirs = ["../../output/Mobile/Web"]
+        res.srcDirs = ["../../output/Mobile/res"]
+    }
+}
+
+tasks.named("preBuild") {
+    doFirst {
+        if (!file("../../output/Mobile/Web/library.js").isFile()) {
+            throw new GradleException("Run python3 Mobile/prepare.py from the repository root first.")
+        }
+    }
+}

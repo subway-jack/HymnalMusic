@@ -78,6 +78,10 @@ enum ScoreReaderSmoke {
         precondition(gray.red > palette.ink.red && gray.red < palette.paper.red)
         for x in 10..<20 {close(sample(x),palette.ink)}
         precondition(image.width == 80 && image.height == 120)
+        let fitted = ScoreImage.render(source, enhanced:false, palette:palette, maxEdge:60)!
+        precondition(fitted.size == CGSize(width:40, height:60))
+        let zoomed = ScoreImage.render(source, enhanced:false, palette:palette, maxEdge:240)!
+        precondition(zoomed.size == recolored.size)
         let unchanged=try Data(contentsOf:source);precondition(sourceBytes == unchanged)
         print("PASS: paper/ink mapping preserves stroke pixels, gray edges, transparent paper, dimensions and original bytes")
 

@@ -427,10 +427,22 @@ def catalog(library, books):
         entry = entities.get(f"song:{song['id']}", {})
         if not isinstance(entry, dict):
             continue
-        provider = entry.get("provenance", {}).get(recording_metadata.FIELD, {}).get("provider")
-        if provider not in ("hymn_service", "manual"):
+        fields = entry.get("fields", {})
+        provenance = entry.get("provenance", {})
+        if not isinstance(fields, dict) or not isinstance(provenance, dict):
             continue
-        ids = recording_metadata.effective_ids(entry.get("fields", {}).get(recording_metadata.FIELD), song)
+        if song["book"] == "小羊诗歌":
+            origin = provenance.get("title", {})
+            page = origin.get("source") if isinstance(origin, dict) else None
+            if (isinstance(page, str) and fields.get("catalog_book") == song["book"]
+                    and type(fields.get("catalog_number")) is int and fields["catalog_number"] == song["number"]
+                    and origin.get("provider") == "lamb_official"
+                    and re.fullmatch(r"https://w247\.net/songs/[^?#\s]+", page)):
+                song["official_page"] = page
+        recording_source = provenance.get(recording_metadata.FIELD, {})
+        if not isinstance(recording_source, dict) or recording_source.get("provider") not in ("hymn_service", "manual"):
+            continue
+        ids = recording_metadata.effective_ids(fields.get(recording_metadata.FIELD), song)
         for kind, recording in ids.items():
             if song[kind + "_id"] <= 0:
                 song[kind + "_id"] = recording
@@ -598,11 +610,31 @@ def resolve_lamb(songs, network, media, workers):
     return resources, problems
 
 
-def resolve(songs, network, media, workers):
+def indexed_lamb_audio(songs, resources, include_backing):
+    """Reuse a permanent audio link only for its published song ID and matching page."""
+    selected = {song["id"]: song for song in songs if song.get("official_page")}
+    counts = Counter(song_id for row in resources for song_id in row["song_ids"])
+    kinds = ("vocal", "backing") if include_backing else ("vocal",)
+    for row in resources:
+        ids = [song_id for song_id in row["song_ids"] if song_id in selected and counts[song_id] == 1
+               and selected[song_id]["official_page"] == row.get("page")]
+        if not ids:
+            continue
+        if all(isinstance(row.get(kind), str) and re.fullmatch(r"https://w247\.net/files/songs/[^?#\s]+\.mp3", row[kind])
+               for kind in kinds):
+            yield dict(row, song_ids=ids)
+
+
+def resolve(songs, network, media, workers, audio_index=(), include_backing=False):
     """Resolve exact legacy recording IDs and independent Lamb catalog pages."""
-    resources, problems, lamb = [], [], []
+    resources = list(indexed_lamb_audio(songs, audio_index, include_backing))
+    indexed = {song_id for resource in resources for song_id in resource["song_ids"]}
+    problems, lamb = [], []
     for song in songs:
-        if song["book"] == "小羊诗歌":
+        if song["id"] in indexed:
+            song["source_status"] = "resolved"
+            song["page"] = song["official_page"]
+        elif song["book"] == "小羊诗歌":
             song.pop("source_status", None)
             lamb.append(song)
         else:
@@ -630,12 +662,16 @@ def cache_usage(root):
     return sum(path.stat().st_size for path in root.glob("*") if path.is_file() and not path.is_symlink() and path.suffix.lower() in (".m4a", ".mp3", ".wav"))
 
 
-def configured_cache_limit():
-    value = subprocess.run(["/usr/bin/defaults", "read", "local.hymnal.music", "HymnalMusic.cacheLimitMB"], capture_output=True, text=True)
+def app_preference(key, default):
+    value = subprocess.run(["/usr/bin/defaults", "read", "local.hymnal.music", "HymnalMusic." + key], capture_output=True, text=True)
     try:
-        return max(0, int(value.stdout.strip())) if value.returncode == 0 else 1000
+        return int(value.stdout.strip()) if value.returncode == 0 else default
     except ValueError:
-        return 1000
+        return default
+
+
+def configured_cache_limit():
+    return max(0, app_preference("cacheLimitMB", 1000))
 
 
 def storage_inventory(library, automation):
@@ -744,7 +780,8 @@ def reuse_audio(library, job):
             continue
         if inside_file(library / "LocalAssets", imported.get(f"audio-{song_id}-{'true' if job['kind'] == 'backing' else 'false'}")):
             continue
-        tracks[key] = dict(existing, songID=song_id, page=job["page"], lastAccess=time.time() - APPLE_EPOCH)
+        tracks[key] = dict(existing, songID=song_id, page=job["page"],
+                           lastAccess=time.time() - APPLE_EPOCH, keepOffline=False)
     atomic_json(root / "tracks.json", tracks)
     return path
 
@@ -791,28 +828,41 @@ def trim_non_audio_trailer(path):
     return None
 
 
-def prepare_audio(path, compress):
-    before = audio_info(path, decode=True)
-    if not before["valid"]:
-        cleaned = trim_non_audio_trailer(path)
-        if cleaned:
-            path = cleaned
-            before = audio_info(path, decode=True)
-    if not before["valid"]:
-        raise ValueError("音频完整解码校验失败")
-    if not compress or before["bitrate"] <= 140000:
-        return path
+def smaller_aac(path, before, aac_kbps):
+    if not before["valid"] or before["bitrate"] <= aac_kbps * 1000 + 12000:
+        return None
     target = path.with_suffix(".m4a")
+    if target == path:
+        return None
     try:
-        result = subprocess.run(["/opt/homebrew/bin/ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(path), "-map", "0:a:0", "-c:a", "aac_at", "-b:a", "128k", "-movflags", "+faststart", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        # -xerror validates the input during the full conversion, in one pass.
+        subprocess.run(["/opt/homebrew/bin/ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y",
+                        "-i", str(path), "-map", "0:a:0", "-c:a", "aac_at", "-aac_at_quality", "2",
+                        "-b:a", f"{aac_kbps}k", "-movflags", "+faststart", str(target)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, check=True)
+        after = audio_info(target, decode=True)
+        if (after["valid"] and abs(after["duration"] - before["duration"]) < .15
+                and target.stat().st_size < path.stat().st_size):
+            return target
     except subprocess.SubprocessError:
-        target.unlink(missing_ok=True)
-        return path
-    after = audio_info(target, decode=True) if result.returncode == 0 else {}
-    if after.get("valid") and abs(after["duration"] - before["duration"]) < .15 and target.stat().st_size < path.stat().st_size:
-        return target
+        pass
     target.unlink(missing_ok=True)
-    return path
+    return None
+
+
+def prepare_audio(path, compress, aac_kbps=128):
+    if compress:
+        encoded = smaller_aac(path, audio_info(path), aac_kbps)
+        if encoded:
+            return encoded
+    if audio_info(path, decode=True)["valid"]:
+        return path
+    cleaned = trim_non_audio_trailer(path)
+    if not cleaned:
+        raise ValueError("音频完整解码校验失败")
+    if compress:
+        return smaller_aac(cleaned, audio_info(cleaned), aac_kbps) or cleaned
+    return cleaned
 
 
 class ResourceHandler:
@@ -834,7 +884,7 @@ def resource_handlers(library, media, args):
         return typed
 
     audio = ResourceHandler("audio", ".mp3", 60 * MB,
-                            lambda path: prepare_audio(path, not args.no_compress),
+                            lambda path: prepare_audio(path, not args.no_compress, getattr(args, "aac_kbps", 128)),
                             lambda job, path, size: publish_audio(library, job, size, path, args.cache_limit_mb * MB),
                             lambda job: reuse_audio(library, job))
     return {
@@ -1046,7 +1096,9 @@ def main(argv=None):
     parser.add_argument("--cache-limit-mb", type=int, help="默认沿用应用设置，未设置时 1000 MB")
     parser.add_argument("--reserve-free-mb", type=int, default=2048)
     parser.add_argument("--include-backing", action="store_true", help="同时批量获取伴奏；默认只下载演唱")
-    parser.add_argument("--no-compress", action="store_true")
+    quality = parser.add_mutually_exclusive_group()
+    quality.add_argument("--no-compress", action="store_true")
+    quality.add_argument("--aac-kbps", type=int, choices=(96, 128), help="新下载缓存音质，默认沿用应用设置")
     parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument("--refresh-recordings", action="store_true", help="刷新已缓存的原版目录、关联音源与 MP3 探测")
     parser.add_argument("--max-recording-requests", type=int, default=2000, help="关联音源补全的请求数预算；复跑复用缓存")
@@ -1067,6 +1119,12 @@ def main(argv=None):
     args.cover_limit_mb = options["cover_limit_mb"]
     if args.cache_limit_mb is None:
         args.cache_limit_mb = configured_cache_limit()
+    if args.aac_kbps is None:
+        saved = app_preference("cacheQuality", None)
+        if saved is None:
+            saved = 128 if app_preference("compressAudio", 1) else 0
+        args.no_compress = args.no_compress or saved == 0
+        args.aac_kbps = 96 if saved == 96 else 128
     if any(getattr(args, name) < 0 for name in ["download_budget_mb", "score_budget_mb", "cache_limit_mb", "reserve_free_mb"]) or args.interval < 0:
         parser.error("预算、容量和间隔不能为负数")
     library = args.library_root.expanduser().resolve()
@@ -1078,6 +1136,7 @@ def main(argv=None):
     if args.command == "plan":
         print(json.dumps(dict(schema_version=1, stages=sorted(stages), config=config, library=str(library),
                               reports=str(state_root), metadata_store=str(library / "Metadata"),
+                              audio_cache_kbps=None if args.no_compress else args.aac_kbps, cache_limit_mb=args.cache_limit_mb,
                               resource_handlers=["vocal", "backing", "score", "cover"]), ensure_ascii=False, indent=2))
         return 0
     if args.command == "status":
@@ -1160,9 +1219,11 @@ def main(argv=None):
                 require_closed()
                 network = Network(state_root, budget, args.interval, args.reserve_free_mb * MB,
                                   dns_seed=library.parent / "network/w247-https.json")
-                if stages.intersection({"audio", "scores"}) or not resources:
-                    resources, problems = resolve(songs, network, media, args.workers)
                 by_id = {song["id"]: song for song in songs}
+                previous_resources = resources
+                if stages.intersection({"audio", "scores"}) or not resources:
+                    audio_index = resources if stages == {"audio"} and not args.retry_errors else ()
+                    resources, problems = resolve(songs, network, media, args.workers, audio_index, args.include_backing)
                 resolved = read_json(library.parent / "resolved.json")
                 assets = read_json(library / "LocalAssets/assets.json")
                 for resource in resources:
@@ -1191,7 +1252,14 @@ def main(argv=None):
                             keys.add(state.plan(kind, resource[kind], resource["page"], needed))
                 require_closed()
                 atomic_json(library.parent / "resolved.json", resolved)
-                atomic_json(state_root / "resolved-resources.json", resources)
+                # A one-song download must not discard the index for other songs.
+                published = list(resources)
+                if stages == {"audio"}:
+                    for row in previous_resources:
+                        other_ids = [song_id for song_id in row["song_ids"] if song_id not in by_id]
+                        if other_ids:
+                            published.append(dict(row, song_ids=other_ids))
+                atomic_json(state_root / "resolved-resources.json", published)
                 execute(state.jobs(keys), library, state, network, media, args)
             except Deferred as error:
                 problems.append(dict(error=str(error)))

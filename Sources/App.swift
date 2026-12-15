@@ -19,6 +19,9 @@ struct HymnalMusicApp: App {
         .commands {
             CommandGroup(replacing:.newItem) {}
             CommandMenu("播放") {
+                Button("随便听听") { store.playQuickMix() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!store.canQuickPlay)
                 Button("播放／暂停") { store.player.toggle() }.keyboardShortcut("p",modifiers:[.command])
                 Button("下一首") { store.player.skip(1) }.keyboardShortcut(.rightArrow,modifiers:.command)
                 Button("上一首") { store.player.skip(-1) }.keyboardShortcut(.leftArrow,modifiers:.command)
@@ -27,6 +30,8 @@ struct HymnalMusicApp: App {
                 Button("现在聆听") { store.navigate(.listen) }.keyboardShortcut("1",modifiers:.command)
                 Button("歌本") { store.navigate(.books) }.keyboardShortcut("2",modifiers:.command)
                 Button("喜爱的诗歌") { store.navigate(.favorites) }.keyboardShortcut("3",modifiers:.command)
+                Button("为你推荐") { store.navigate(.recommendations) }.keyboardShortcut("4",modifiers:.command)
+                Button("最近播放") { store.navigate(.history) }.keyboardShortcut("5",modifiers:.command)
                 Divider()
                 Button("设置") { store.navigate(.settings) }.keyboardShortcut(",",modifiers:.command)
             }

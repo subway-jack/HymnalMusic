@@ -75,12 +75,49 @@ class BatchSmoke(unittest.TestCase):
         self.assertEqual(self.network.calls, 1)
         self.execute()
         self.assertEqual(self.network.calls, 1)
+        index = self.library / "AudioCache/tracks.json"
+        tracks = batch.read_json(index)
+        tracks["1-vocal"]["keepOffline"] = True
+        batch.atomic_json(index, tracks)
         self.plan((2,))
         self.execute()
         tracks = batch.read_json(self.library / "AudioCache/tracks.json")
         self.assertEqual(tracks["1-vocal"]["filename"], tracks["2-vocal"]["filename"])
+        self.assertTrue(tracks["1-vocal"]["keepOffline"])
+        self.assertFalse(tracks["2-vocal"]["keepOffline"])
         self.assertEqual(self.network.calls, 1)
         self.assertEqual(json.loads(self.state.jobs({key})[0]["songs"]), [1, 2])
+
+    def test_audio_only_reuses_only_matching_permanent_links(self):
+        page = "https://w247.net/songs/shared/"
+        song = dict(id=1, book="小羊诗歌", official_page=page)
+        row = dict(page=page, song_ids=[1, 2], vocal="https://w247.net/files/songs/shared.mp3")
+        with patch.object(batch, "resolve_lamb", return_value=([], [])) as refresh:
+            resources, issues = batch.resolve([song], None, None, 1, [row])
+            self.assertEqual(resources, [dict(row, song_ids=[1])])
+            self.assertEqual(issues, [])
+            refresh.assert_not_called()
+            for index in ([dict(row, page=page + "other")], [dict(row, song_ids=[2])],
+                          [dict(row, vocal=row["vocal"] + "?expires=1")], [row, row], []):
+                batch.resolve([song], None, None, 1, index)
+                refresh.assert_called_once()
+                refresh.reset_mock()
+            batch.resolve([song], None, None, 1, [row], include_backing=True)
+            refresh.assert_called_once()
+        self.assertEqual(row["song_ids"], [1, 2])
+
+    def test_fast_aac_checks_duration_decode_and_size(self):
+        path = self.root / "high.mp3"
+        subprocess.run(["/opt/homebrew/bin/ffmpeg", "-v", "error", "-i", str(self.fixture),
+                        "-c:a", "libmp3lame", "-b:a", "320k", str(path)], check=True)
+        original = batch.audio_info(path)
+        compact = batch.prepare_audio(path, True, 96)
+        self.assertEqual(compact.suffix, ".m4a")
+        saved = batch.audio_info(compact, decode=True)
+        self.assertTrue(saved["valid"])
+        self.assertLess(saved["bytes"], original["bytes"])
+        self.assertLess(abs(saved["duration"] - original["duration"]), .15)
+        self.assertEqual(batch.prepare_audio(self.fixture, True, 96), self.fixture)
 
     def test_missing_and_corrupt_cache_are_repaired(self):
         self.plan()
@@ -213,13 +250,14 @@ class BatchSmoke(unittest.TestCase):
         self.assertIsNone(batch.inside_file(root, "../somewhere.pdf"))
 
     def test_running_application_detection_uses_actual_process_identity(self):
-        # A harmless sleep binary tests the real process path lookup without UI.
+        # A locally built sleeper can run at the test bundle path on macOS.
         binary = self.root / "Fake.app/Contents/MacOS/HymnalMusic"
         binary.parent.mkdir(parents=True)
-        shutil.copyfile("/bin/sleep", binary)
-        binary.chmod(0o700)
-        process = subprocess.Popen([str(binary), "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["xcrun", "clang", "-x", "c", "-", "-o", str(binary)],
+                       input=b"#include <unistd.h>\nint main(void) { sleep(10); return 0; }", check=True)
+        process = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
+            self.assertIsNone(process.poll())
             self.assertTrue(REAL_APP_RUNNING())
         finally:
             process.terminate()
@@ -287,7 +325,13 @@ class BatchSmoke(unittest.TestCase):
         audio.parent.mkdir(parents=True)
         shutil.copyfile(self.fixture, audio)
         before = {path: batch.sha256(path) for path in db.glob("*.db")}
+        page = "https://w247.net/songs/shared/"
+        entry = dict(fields=dict(catalog_book="小羊诗歌", catalog_number=1),
+                     provenance=dict(title=dict(provider="lamb_official", source=page)))
+        batch.atomic_json(self.library / "Metadata/manifest.json",
+                          dict(schema_version=1, entities={"song:1": entry, "song:2": entry}))
         songs = batch.catalog(self.library, ["小羊诗歌"])
+        self.assertEqual([song.get("official_page") for song in songs], [page, None, None])
         result = batch.audit(self.library, songs, self.state, IdentityMedia())
         group = result["versions"][0]
         self.assertEqual(sorted(len(ids) for ids in group["exact_normalized_lyrics_groups"].values()), [1, 2])

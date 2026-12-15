@@ -162,7 +162,65 @@ def inspect_sources(cache, recordings):
                 validation="live_headers_and_MP3_signature_not_full_decode_or_playback", samples=samples)
 
 
-def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=(8, 180), max_seconds=None):
+def audio_chunks(response, reopen, partial, total, on_retry):
+    """Continue an interactive transfer without replacing bytes already served to AVPlayer."""
+    if on_retry is None:
+        yield from response.iter_content(65536)
+        return
+    from curl_cffi.requests.exceptions import RequestException
+
+    etag = response.headers.get("etag", "")
+    strong = etag.startswith('"') and etag.endswith('"')
+    received = 0
+    for attempt in range(3):
+        headers = {}
+        if attempt:
+            on_retry(attempt)
+            time.sleep(0.25 * attempt)
+            if received and total and strong:
+                headers = {"Range": f"bytes={received}-", "If-Range": etag}
+        try:
+            with (reopen(headers) if attempt else nullcontext(response)) as current:
+                replay = 0
+                if attempt:
+                    if current.status_code in (408, 500, 502, 503, 504):
+                        raise ConnectionError("Temporary audio service error")
+                    if strong and current.headers.get("etag", etag) != etag:
+                        raise ValueError("Recording changed during retry")
+                    length = int(current.headers.get("content-length", 0))
+                    if current.status_code == 206:
+                        expected = f"bytes {received}-{total - 1}/{total}"
+                        if not headers or current.headers.get("content-range") != expected or length != total - received:
+                            raise ValueError("Incorrect recording range")
+                    elif current.status_code == 200 and length == total:
+                        # A server can ignore Range, or supply no strong validator.
+                        # Compare the entire prefix before publishing another byte.
+                        replay = received
+                    else:
+                        raise ValueError("Unexpected recording response on retry")
+                with (partial.open("rb") if replay else nullcontext()) as previous:
+                    for chunk in current.iter_content(65536):
+                        if replay:
+                            count = min(len(chunk), replay)
+                            if previous.read(count) != chunk[:count]:
+                                raise ValueError("Recording prefix changed during retry")
+                            chunk = chunk[count:]
+                            replay -= count
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if total and received > total:
+                            raise ValueError("Recording exceeds the declared size")
+                        yield chunk
+                if replay or not received or (total and received != total):
+                    raise ConnectionError("Incomplete audio transfer")
+                return
+        except (RequestException, ConnectionError, TimeoutError):
+            if attempt == 2 or (total and received >= total):
+                raise
+
+
+def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=(8, 180), max_seconds=None, on_retry=None):
     from curl_cffi import CurlOpt, requests
     recording = resource_id(url)
     kind = "image" if urlsplit(url).path == "/api/download/image" else "music"
@@ -189,10 +247,13 @@ def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=
             if remaining <= 0:
                 break
             try:
-                current = signed_url(selected, recording, kind=kind)
                 with requests.Session(verify=True, curl_options={CurlOpt.TIMEOUT_MS: max(1, int(remaining * 1000))}) as session:
-                    with session.stream("GET", current, headers=client_headers(), allow_redirects=False,
-                                        timeout=(min(timeout[0], 6, remaining), min(timeout[1], remaining))) as response:
+                    def open_recording(extra_headers):
+                        address = signed_url(selected, recording, kind=kind)
+                        return session.stream("GET", address, headers={**client_headers(), **extra_headers}, allow_redirects=False,
+                                              timeout=(min(timeout[0], 6, remaining), min(timeout[1], remaining)))
+
+                    with open_recording({}) as response:
                         if response.status_code != 200:
                             raise ValueError(f"HTTP {response.status_code}")
                         content_type = response.headers.get("content-type", "").split(";")[0].lower()
@@ -207,7 +268,7 @@ def fetch(url, output, cache, maximum, progress=None, rename_lock=None, timeout=
                             if progress:
                                 received_any = True
                                 progress(partial, 0, total, False)
-                            for chunk in response.iter_content(65536):
+                            for chunk in audio_chunks(response, open_recording, partial, total, on_retry):
                                 if not chunk:
                                     continue
                                 if not size:
