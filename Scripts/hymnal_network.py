@@ -163,6 +163,8 @@ class ProgressiveAudio:
         self.complete = False
         self.error = None
         self.retries = 0
+        self.filename = "audio.mp3"
+        self.content_type = "audio/mpeg"
         self.condition = threading.Condition()
         self.token = secrets.token_urlsafe(24)
         self.last_write = 0
@@ -181,7 +183,7 @@ class ProgressiveAudio:
                 self.serve_audio()
 
             def serve_audio(self, head=False):
-                if self.path != f"/{owner.token}/audio.mp3":
+                if self.path != f"/{owner.token}/{owner.filename}":
                     self.send_error(404)
                     return
                 with owner.condition:
@@ -209,7 +211,7 @@ class ProgressiveAudio:
                         self.end_headers()
                         return
                 self.send_response(206 if requested else 200)
-                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Type", owner.content_type)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(last-first+1))
                 self.send_header("Cache-Control", "no-store")
@@ -244,11 +246,21 @@ class ProgressiveAudio:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
-        self.url = f"http://127.0.0.1:{self.server.server_port}/{self.token}/audio.mp3"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_port}/{self.token}/{self.filename}"
 
     def update(self, path, received, total, complete):
         with self.condition:
+            if received < 12 and not complete:
+                return
+            if not self.received:
+                with path.open("rb") as source:
+                    if hymnal_service.audio_extension(source.read(12)) == ".m4a":
+                        self.filename = "audio.m4a"
+                        self.content_type = "audio/mp4"
             self.retries = 0
             self.path, self.received, self.total, self.complete = path, received, total, complete
             self.condition.notify_all()

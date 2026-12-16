@@ -120,7 +120,8 @@ final class HymnDatabase: @unchecked Sendable {
                 offline = try Self.open(root.appendingPathComponent("db/offline.db"))
                 personal = try? Self.open(root.appendingPathComponent("db/personal.db"))
             }
-            if let data = try? Data(contentsOf:catalogRoot.appendingPathComponent("Metadata/manifest.json")),
+            let manifest = catalogRoot.appendingPathComponent("Metadata/manifest.json")
+            if let data = try? Data(contentsOf: manifest, options: .mappedIfSafe),
                let document = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
                document["schema_version"] as? Int == 1,
                let entities = document["entities"] as? [String:[String:Any]] {
@@ -190,7 +191,7 @@ final class HymnDatabase: @unchecked Sendable {
             let id=Int(r[0]) ?? 0, bookID=Int(r[1]) ?? 0, number=Int(r[4]) ?? 0
             let originalVocal=Int(r[7]) ?? 0, originalBacking=Int(r[8]) ?? 0
             var vocal=originalVocal, backing=originalBacking
-            if let entry=metadataEntries["song:\(id)"],
+            if (originalVocal <= 0 || originalBacking <= 0), let entry=metadataEntries["song:\(id)"],
                let provenance=entry["provenance"] as? [String:[String:Any]],
                let provider=provenance["custom.hymn_audio"]?["provider"] as? String,
                ["hymn_service","manual"].contains(provider),
@@ -313,9 +314,17 @@ final class HymnDatabase: @unchecked Sendable {
         if let cached {
             entries = cached
         } else {
-            let rows = query(catalog, "SELECT id,n FROM Image WHERE firstletter=? ORDER BY bookid,no,mt", [first])
+            var rows: [(id: Int, title: String)] = []
+            var characters = Set<Character>()
+            forEachRow(catalog, "SELECT id,n FROM Image WHERE firstletter=? ORDER BY bookid,no,mt", [first]) { row in
+                guard let text = sqlite3_column_text(row, 1) else { return }
+                let title = String(cString: text)
+                rows.append((Int(sqlite3_column_int64(row, 0)), title))
+                for character in title where !character.isASCII && character.isLetter {
+                    characters.insert(character)
+                }
+            }
             guard !Task.isCancelled else { return [] }
-            let characters = Set(rows.flatMap { $0[1].filter { !$0.isASCII && $0.isLetter } })
             let input = characters.map(String.init).joined(separator: "\n")
             let latin = input.applyingTransform(.toLatin, reverse: false) ?? input
             let lines = latin.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
@@ -325,10 +334,9 @@ final class HymnDatabase: @unchecked Sendable {
                 if let letter = syllable.first, letter.isASCII && letter.isLetter { lookup[character] = letter }
             }
             entries = rows.compactMap { row in
-                guard let id = Int(row[0]) else { return nil }
-                let letters = row[1].compactMap { lookup[$0] }
+                let letters = row.title.compactMap { lookup[$0] }
                 guard !letters.isEmpty else { return nil }
-                return (id, first.lowercased() + String(letters.dropFirst()))
+                return (row.id, first.lowercased() + String(letters.dropFirst()))
             }
             guard !Task.isCancelled else { return [] }
             lock.lock()

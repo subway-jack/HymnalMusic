@@ -48,6 +48,7 @@ function stored(key) {
 
 const favorites = new Set(stored("favorites"));
 let historyIds = stored("played");
+let recommended = stored("recommended");
 let skipped = stored("skipped");
 let completed = stored("completed");
 let pairs = loadPairs();
@@ -63,6 +64,7 @@ let lastScore = null;
 let visible = [];
 let queue = [];
 let mix = [];
+let startedMix = false;
 let dragging = false;
 let heard = 0;
 let recorded = false;
@@ -73,11 +75,11 @@ if (!pool.length) {
         pool.push(...ids.filter(id => catalog.vocals[indexById[id]]).slice(0, 12));
     }
 }
-const coreBooks = new Set(pool.map(id => catalog.books[indexById[id]]));
+const coreTracks = new Set(pool);
 const discovery = new Map();
 for (let i = 0; i < catalog.ids.length; i++) {
     const book = catalog.books[i];
-    if (catalog.vocals[i] && !coreBooks.has(book)) group(discovery, book, catalog.ids[i]);
+    if (catalog.vocals[i] && !coreTracks.has(catalog.ids[i])) group(discovery, book, catalog.ids[i]);
 }
 const sceneBits = new Map(scenes.map((scene, i) => [scene.id, 1 << i]));
 const scenePools = new Map();
@@ -132,13 +134,23 @@ function save(key, ids) {
     catch { showToast("未能保存本机听歌记录"); }
 }
 
-function uniqueTracks(ids, maxCount = Infinity, excludedTitle = null) {
+const mixTitles = new Map();
+function mixTitle(id) {
+    if (mixTitles.has(id)) return mixTitles.get(id);
+    const index = indexById[id];
+    const title = baseTitle(catalog.simple[index] || catalog.names[index]);
+    const normalized = title.toLowerCase().replaceAll("祢", "你").replace(/[^\p{L}\p{N}]/gu, "") || title;
+    mixTitles.set(id, normalized);
+    return normalized;
+}
+
+function uniqueTracks(ids, maxCount = Infinity, excludedTitle = null, key = mixTitle) {
     const seen = new Set();
     const sources = new Set();
     const tracks = [];
     for (const id of ids) {
         const source = catalog.vocals[indexById[id]];
-        const title = titleKey(id);
+        const title = key(id);
         if (!source || seen.has(title) || sources.has(source)) continue;
         seen.add(title);
         sources.add(source);
@@ -170,13 +182,30 @@ function otherBooks(scene) {
     return scenePools.get(scene.id);
 }
 
-function chooseMix(previous = [], scene = null, excluded = []) {
+function rememberRecommendations(ids) {
+    if (!ids.length) return;
+    recommended = [...new Set([...ids].reverse().concat(recommended))];
+    save("recommended", recommended);
+}
+
+function chooseMix(previous = [], scene = null, excluded = [], avoidSkips = true) {
     const scores = new Map();
-    const recent = new Set(historyIds.slice(0, 12));
-    const previousKeys = new Set(previous.map(titleKey));
-    const blocked = new Set([...skipped, ...excluded].filter(id => byId.has(id)));
+    // Keep exposure separate from listening. A new title beats every recent
+    // title or recording, even when the latter has many matching neighbors.
+    const recent = [active.id, ...previous.slice(-12).reverse(), ...recommended, ...historyIds];
+    const recentTitles = new Map();
+    const recentSources = new Map();
+    for (const [index, id] of recent.reverse().entries()) {
+        if (!byId.has(id)) continue;
+        recentTitles.set(mixTitle(id), index + 1);
+        recentSources.set(catalog.vocals[indexById[id]], index + 1);
+    }
+    function recency(id) {
+        return Math.max(recentTitles.get(mixTitle(id)) || 0, recentSources.get(catalog.vocals[indexById[id]]) || 0);
+    }
+    const blocked = new Set([...(avoidSkips ? skipped : []), ...excluded].filter(id => byId.has(id)));
     const usedSources = new Set([...blocked].map(id => byId.get(id)[4]));
-    const usedKeys = new Set(excluded.map(titleKey));
+    const usedKeys = new Set(excluded.filter(id => byId.has(id)).map(mixTitle));
     const affinity = new Map();
     const anchors = [...new Set([...favorites, ...completed, ...historyIds.slice(0, 20)])]
         .filter(id => !skipped.includes(id));
@@ -192,35 +221,36 @@ function chooseMix(previous = [], scene = null, excluded = []) {
     }
     function available(id) {
         const source = catalog.vocals[indexById[id]];
-        return source && !blocked.has(id) && !usedSources.has(source) && !usedKeys.has(titleKey(id));
+        return source && !blocked.has(id) && !usedSources.has(source) && !usedKeys.has(mixTitle(id));
     }
     const candidates = [...new Set([...pool, ...anchors, ...scores.keys()])]
         .filter(id => available(id) && (!scene || inScene(id, scene)));
     const byOrigin = new Map();
+    const priority = new Map();
     for (const id of candidates) {
         const row = byId.get(id);
         const terms = details[id]?.tags || [];
         const shared = terms.reduce((sum, tag) => sum + (affinity.get(tag) || 0), 0);
         const base = (scores.get(id) || 0) + Math.min(0.3, shared * 0.04);
-        const penalty = (previousKeys.has(titleKey(id)) ? 5 : 0) + (recent.has(id) || active.id === id ? 3 : 0);
-        scores.set(id, base + Math.random() * 0.45 - penalty);
-        if (!penalty) group(byOrigin, row[1], id);
+        priority.set(id, recency(id));
+        scores.set(id, base + Math.random() * 0.45);
+        if (!priority.get(id)) group(byOrigin, row[1], id);
     }
     if (!anchors.length && byOrigin.size) {
         const opener = randomItem(randomItem([...byOrigin.values()]));
         scores.set(opener, 1);
     }
-    const ranked = uniqueTracks(candidates.sort((a, b) => scores.get(b) - scores.get(a)));
+    const ranked = uniqueTracks(candidates.sort((a, b) => priority.get(a) - priority.get(b) || scores.get(b) - scores.get(a)));
     const picks = [];
     function take(id, position) {
         const row = byId.get(id);
-        usedKeys.add(titleKey(id));
+        usedKeys.add(mixTitle(id));
         usedSources.add(row[4]);
         picks.splice(position, 0, id);
     }
-    while (picks.length < 12 && ranked.length) {
+    while (picks.length < 12 && ranked.length && !priority.get(ranked[0])) {
         const last = byId.get(picks.at(-1));
-        const next = ranked.findIndex(id => byId.get(id)[1] !== last?.[1]);
+        const next = ranked.findIndex(id => !priority.get(id) && byId.get(id)[1] !== last?.[1]);
         take(ranked.splice(Math.max(0, next), 1)[0], picks.length);
     }
     const extras = otherBooks(scene);
@@ -228,15 +258,28 @@ function chooseMix(previous = [], scene = null, excluded = []) {
     const favored = anchors.map(id => byId.get(id)[1]).filter(book => extras.has(book));
     const needed = Math.max(2, 12 - picks.length);
     let added = 0;
-    for (let attempt = 0; attempt < 32 && bookIDs.length && added < needed; attempt++) {
-        const book = attempt === 0 && favored.length ? randomItem(favored) : randomItem(bookIDs);
+    while (bookIDs.length && added < needed) {
+        const book = bookIDs.length === extras.size && favored.length ? randomItem(favored) : randomItem(bookIDs);
         bookIDs.splice(bookIDs.indexOf(book), 1);
-        const ids = extras.get(book).filter(id => available(id) && !recent.has(id) && !previousKeys.has(titleKey(id)));
+        const ids = extras.get(book).filter(id => available(id) && !recency(id));
         if (!ids.length) continue;
         take(randomItem(ids), added === 0 ? 4 : 9);
         added++;
     }
-    return picks.slice(0, 12);
+    if (picks.length < 12) {
+        // A narrow scene may have all its remaining songs in one book.
+        const remaining = [...new Set([...ranked, ...[...extras.values()].flat()])].filter(available);
+        for (const id of remaining) priority.set(id, recency(id));
+        remaining.sort((a, b) => priority.get(a) - priority.get(b));
+        for (const id of remaining) {
+            if (picks.length >= 12) break;
+            if (available(id)) take(id, picks.length);
+        }
+    }
+    const result = picks.slice(0, 12);
+    if (!result.length && avoidSkips && skipped.length) return chooseMix(previous, scene, excluded, false);
+    rememberRecommendations(result);
+    return result;
 }
 
 function artwork(id) {
@@ -256,13 +299,13 @@ function label(id, extra = "") {
     return `${artwork(id)}<span><span class="name">${text(byId.get(id)[3])}</span><small>${text(extra || subtitle(id))}</small></span>`;
 }
 
-function songRow(id) {
+function songRow(id, position) {
     const row = byId.get(id);
     const versions = versionCounts[titleKey(id)];
     const favorite = favorites.has(id);
     const playable = row[4] || pairFor(id);
     return `<div class="row ${active.id === id ? "active" : ""}" data-row="${id}">
-        <button class="label" data-action="${playable ? "play" : "versions"}" data-id="${id}">${label(id, playable ? "" : subtitle(id) + " · 查谱")}</button>
+        <button class="label" data-action="${playable ? "play" : "versions"}" data-id="${id}" data-position="${position}">${label(id, playable ? "" : subtitle(id) + " · 查谱")}</button>
         <button class="variants" data-action="versions" data-id="${id}">${versions > 1 ? versions + " 版" : "谱"}</button>
         <button class="heart" data-action="like" data-id="${id}" aria-label="${favorite ? "取消喜爱" : "加入喜爱"}">${favorite ? "♥" : "♡"}</button>
     </div>`;
@@ -277,7 +320,7 @@ function list(ids, empty = "暂无曲目") {
 
 const tags = [...topics].sort((a, b) => b[1].length - a[1].length);
 const albumIds = [...albums.keys()];
-const stations = [{id:"private",name:"私人电台"}, ...scenes];
+const stations = [{id:"private",name:"私人电台"}, ...scenes, {id:"mix",name:"为你推荐"}];
 
 function stationFor(token) {
     return stations.find(scene => scene.id === token?.split("#")[0]);
@@ -298,6 +341,7 @@ function savedVersions(items) {
 }
 
 function home() {
+    visible = mix;
     const station = stationFor(active.station);
     const radio = station
         ? `<button data-action="endRadio" aria-label="结束${text(station.name)}">结束 · ${text(station.name)}</button>`
@@ -312,7 +356,7 @@ function home() {
             `<button data-action="radio" data-id="${i+1}" aria-pressed="${station === scene}">${text(scene.name)}</button>`).join("")}</div>
         ${saved}
         <div class="section"><h2>为你推荐</h2><button data-action="refresh">换一批</button></div>
-        ${list(mix)}`;
+        <div id="recommendations">${mix.map(songRow).join("")}</div>`;
 }
 
 function booksPage() {
@@ -353,7 +397,36 @@ function search(query) {
     return list(results, "没有找到相关诗歌");
 }
 
+// Keep a bounded DOM even when the user scrolls through thousands of tracks.
+const feedObserver = new IntersectionObserver(entries => {
+    const rows = $("recommendations");
+    if (screen !== "home" || !rows || !entries.some(e => e.isIntersecting && e.target === rows.lastElementChild)) return;
+    feedObserver.disconnect();
+    const more = chooseMix(mix);
+    if (!more.length) return;
+    const main = $("main");
+    const start = mix.length;
+    mix.push(...more);
+    rows.insertAdjacentHTML("beforeend", more.map((id, index) => songRow(id, start + index)).join(""));
+    if (mix.length > 240) {
+        const oldHeight = main.scrollHeight;
+        const position = main.scrollTop;
+        mix.splice(0, 48);
+        rows.innerHTML = mix.map(songRow).join("");
+        main.scrollTop = position + main.scrollHeight - oldHeight;
+    }
+    feedObserver.observe(rows.lastElementChild);
+}, {root: $("main"), rootMargin: "0px 0px 160px"});
+
+function refreshMix() {
+    mix = chooseMix(mix);
+    startedMix = false;
+    render();
+    $("main").scrollTop = 0;
+}
+
 function render() {
+    feedObserver.disconnect();
     $("title").textContent = title;
     $("finder").hidden = screen !== "search";
     for (const button of document.querySelectorAll("nav button")) {
@@ -372,6 +445,7 @@ function render() {
         case "pairs": html = savedVersions(pairs) || "<p>暂无常用版本</p>"; break;
     }
     $("main").innerHTML = html;
+    if (screen === "home" && mix.length > 1) feedObserver.observe($("recommendations").lastElementChild);
 }
 
 function openPage(name, heading, key = "") {
@@ -480,18 +554,49 @@ function* followingTracks(sequence, start) {
     for (let i = 0; i < start; i++) yield sequence[i];
 }
 
+// The phone's audio service can outlive its WebView. Send only track metadata
+// for a shuffled reserve, keeping Android's service message comfortably small.
+function backgroundTracks(station, queued) {
+    const scene = stationFor(station);
+    if (!scene || platformInfo?.platform === "Windows") return;
+    const candidates = scene.terms ? pool.filter(id => inScene(id, scene)) : [...pool];
+    for (const ids of otherBooks(scene.terms ? scene : null).values()) {
+        if (ids.length) candidates.push(randomItem(ids));
+    }
+    const seen = new Set([...queued.map(item => item.id), ...skipped, ...recommended]);
+    const titles = new Set([...seen].map(mixTitle));
+    const sources = new Set([...seen].map(id => catalog.vocals[indexById[id]]));
+    const reserve = [];
+    while (candidates.length && reserve.length < 240) {
+        const index = Math.floor(Math.random() * candidates.length);
+        const id = candidates[index];
+        candidates[index] = candidates.at(-1);
+        candidates.pop();
+        const title = mixTitle(id);
+        const source = catalog.vocals[indexById[id]];
+        if (titles.has(title) || sources.has(source)) continue;
+        reserve.push(id);
+        titles.add(title);
+        sources.add(source);
+    }
+    return itemsFor(reserve);
+}
+
 function play(id, backing = null, sequence = visible, station = "") {
     const selected = byId.get(id);
     const pair = backing === null ? pairFor(id) : null;
     if (!pair && !selected[backing ? 5 : 4]) return versions(id);
     const start = sequence.indexOf(id);
-    const rest = start < 0 ? (neighbors[id] || mix) : followingTracks(sequence, start);
-    const following = uniqueTracks(rest, 39, titleKey(id));
+    const rest = start < 0 ? (neighbors[id] || mix) :
+        station ? sequence.slice(start + 1) : followingTracks(sequence, start);
+    const key = station ? mixTitle : titleKey;
+    const following = uniqueTracks(rest, 39, key(id), key);
     const items = itemsFor([id, ...following], backing);
     if (!items.length) return;
+    if (station.startsWith("mix#")) startedMix = true;
     refillRequest = "";
-    send({type:"play", items, station});
-    if (pair && !station) {
+    send({type:"play", items, station, reserve:backgroundTracks(station, items)});
+    if (pair && (!station || station.startsWith("mix#"))) {
         versionId = pair.voice;
         showScore(pair.score);
     }
@@ -505,15 +610,19 @@ function startRadio(scene) {
 
 function refillRadio(state) {
     const scene = stationFor(state.station);
-    if (!scene || state.queue.length - state.index > 4) return;
+    if (!scene || state.queue.length - state.index > 4) {
+        refillRequest = "";
+        return;
+    }
     const last = state.queue.at(-1);
-    const key = state.station + ":" + last;
+    const key = state.station + ":" + last + ":" + state.index;
     if (key === refillRequest) return;
-    const picks = chooseMix([], scene.terms ? scene : null, state.queue);
+    const playing = state.queue.slice(state.index);
+    const picks = chooseMix([], scene.terms ? scene : null, playing);
     const items = itemsFor(picks);
     if (items.length) {
         refillRequest = key;
-        send({type:"append", station:state.station, last, items});
+        send({type:"append", station:state.station, last, items, reserve:backgroundTracks(state.station, items)});
     }
 }
 
@@ -621,10 +730,10 @@ document.addEventListener("click", event => {
         case "topic": openPage(action, tags[id][0], id); break;
         case "album": openPage(action, details[albums.get(albumIds[id])[0]].album, id); break;
         case "quick":
-            if (active.id === mix[0]) { mix = chooseMix(mix); render(); }
-            if (mix.length) play(mix[0]);
+            if (startedMix || active.id === mix[0]) refreshMix();
+            if (mix.length) play(mix[0], null, mix, "mix#" + Date.now());
             break;
-        case "refresh": mix = chooseMix(mix); render(); break;
+        case "refresh": refreshMix(); break;
         case "radio": startRadio(stations[id]); break;
         case "endRadio": send({type:"endRadio"}); break;
         case "savePair": saveCurrentPair(); break;
@@ -641,6 +750,10 @@ document.addEventListener("click", event => {
             break;
         case "play":
             if (screen === "queue" && active.station) send({type:"jump", station:active.station, id});
+            else if (screen === "home" && mix.includes(id)) {
+                const index = Number(button.dataset.position);
+                play(id, null, mix.slice(index), "mix#" + Date.now());
+            }
             else play(id);
             break;
         case "versions": versions(id || active.id); break;
@@ -733,7 +846,7 @@ window.receive = state => {
             lastScore = {id: state.id, image, scroll: 0};
             showScore(state.id);
         };
-        const format = state.data.startsWith("iVBOR") ? "png" : "jpeg";
+        const format = state.data.startsWith("iVBOR") ? "png" : state.data.startsWith("R0lG") ? "gif" : "jpeg";
         image.src = "data:image/" + format + ";base64," + state.data;
         return;
     }
@@ -769,6 +882,7 @@ window.receive = state => {
     if ($("sheet").open && updateSheet) showListening();
     if (queueChanged) {
         const ids = state.queue.filter(id => byId.has(id));
+        if (state.station && state.fromReserve) rememberRecommendations(ids);
         const index = ids[state.index] === state.id ? state.index : Math.max(0, ids.indexOf(state.id));
         queue = state.station ? ids.slice(index) : [...ids.slice(index), ...ids.slice(0, index)];
         if (screen === "queue") render();

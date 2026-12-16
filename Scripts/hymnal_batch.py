@@ -359,6 +359,9 @@ class Network:
             received = 0
             try:
                 with requests.Session(verify=True, curl_options={CurlOpt.TIMEOUT_MS: 12000}) as session:
+                    if probe_id is not None:
+                        base = hymn_service.BACKUP_BASE if attempt else hymn_service.DOWNLOAD_BASE
+                        url = hymn_service.signed_url(base, probe_id)
                     with session.stream("GET", url, headers={**hymn_service.client_headers(), **headers},
                                         timeout=(6, 12), allow_redirects=False) as response:
                         if response.status_code >= 500 or response.status_code == 429:
@@ -400,7 +403,7 @@ class Network:
         return self.service_request(url, headers)
 
     def recording_probe(self, recording):
-        return self.service_request(hymn_service.signed_url(hymn_service.CANONICAL_BASE, recording),
+        return self.service_request(hymn_service.canonical_url(recording),
                                     {"Range": "bytes=0-1023"}, recording)
 
 
@@ -710,7 +713,9 @@ def publish_audio(library, job, source, result, limit):
     root.mkdir(parents=True, exist_ok=True)
     tracks = read_json(root / "tracks.json")
     digest = sha256(result)
-    name = digest + result.suffix.lower()
+    with result.open("rb") as audio:
+        extension = hymn_service.audio_extension(audio.read(12)) or result.suffix.lower()
+    name = digest + extension
     target = root / name
     previous_size = target.stat().st_size if inside_file(root, name) else 0
     additional = max(0, result.stat().st_size - previous_size)

@@ -104,7 +104,7 @@
         const {ahead, src} = pending;
         pending = null;
         if (ahead || src !== tracks[index].src) return;
-        if (data.data !== src + ".mp3") return fail();
+        if (data.data !== src + ".mp3" && data.data !== src + ".m4a") return fail();
         audio.src = "https://recordings.example/" + data.data;
         if (wanted) play();
     });

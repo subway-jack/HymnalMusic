@@ -1,6 +1,6 @@
 import Foundation
 import AVFoundation
-import PDFKit
+import ImageIO
 
 @main
 enum LiveAudioSmoke {
@@ -13,8 +13,19 @@ enum LiveAudioSmoke {
             try FileManager.default.createSymbolicLink(at:root.appendingPathComponent("db"),withDestinationURL:HymnDatabase.defaultRoot.appendingPathComponent("db"))
         }
         let database=try HymnDatabase(root:root)
-        let song=database.songs(ids:[CommandLine.arguments.count > 2 ? Int(CommandLine.arguments[2])! : 29800]).first!
-        let downloads=AudioDownloads(bridgeScript:URL(fileURLWithPath:FileManager.default.currentDirectoryPath+"/Scripts/hymnal_network.py"))
+        let id = CommandLine.arguments.dropFirst(2).compactMap { Int($0) }.first ?? 29800
+        guard let song = database.songs(ids: [id]).first else { throw AudioDownloadError.unavailable }
+        let bridge = HymnDatabase.defaultRoot.deletingLastPathComponent().appendingPathComponent("engines/network")
+        let engines = root.appendingPathComponent("engines")
+        if !CommandLine.arguments.contains("--native"), FileManager.default.fileExists(atPath: bridge.path),
+           !FileManager.default.fileExists(atPath: engines.path) {
+            try FileManager.default.createDirectory(at: engines, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: engines.appendingPathComponent("network"), withDestinationURL: bridge)
+        }
+        let script = URL(fileURLWithPath: FileManager.default.currentDirectoryPath + "/Scripts/hymnal_network.py")
+        let native = CommandLine.arguments.contains("--native")
+        let downloads = AudioDownloads(session: native ? .shared : nil, bridgeScript: native ? nil : script,
+                                       networkRoot: root)
         let player=HymnPlayer(); player.volume=0; player.database=database; player.downloader=downloads
         var downloaded=false; player.onDownloaded={downloaded=true}
         let began=Date(); var first:Double?; var duringDownload=false
@@ -46,10 +57,13 @@ enum LiveAudioSmoke {
         var result:[String:Any]=["song":song.name,"book":song.book,"song_id":song.id,"recording_id":song.vocalID,"first_play_seconds":first,"played_during_download":duringDownload,"cache_complete_seconds":full,"cached_replay_seconds":replay,"audio":file.path,"cache_bytes":database.audioCache.usedBytes,"volume":0,"real_network":true]
         if AudioDownloads.supportsScore(song) {
             try await downloads.fetchScore(song,assets:database.assets)
-            let score=database.scoreURL(song)!
-            let pdf=PDFDocument(url:score)!
-            precondition(pdf.pageCount > 0)
-            result["pdf"]=score.path; result["pdf_pages"]=pdf.pageCount
+            guard let score = database.assets.originalScore(song),
+                  let source = CGImageSourceCreateWithURL(score as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                throw AudioDownloadError.invalid
+            }
+            result["score"] = score.path
+            result["score_pixels"] = [image.width, image.height]
         }
         let output=try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys])
         try output.write(to:root.appendingPathComponent("result.json"))

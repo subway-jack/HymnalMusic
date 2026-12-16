@@ -19,7 +19,7 @@ final class MediaSource {
     final Map<String,String> headers = new HashMap<>();
 
     // Mirror the public request format used by Scripts/hymnal_service.py.
-    MediaSource(String id, boolean image) {
+    MediaSource(String id, boolean image, boolean backup) {
         if (!image && id.matches("https://w247\\.net/files/songs/[^?#\\s]+\\.mp3")) {
             url = id;
             return;
@@ -33,7 +33,8 @@ final class MediaSource {
         long now = System.currentTimeMillis();
         long seconds = (now - epoch.getTimeInMillis()) / 1000;
         String checksum = digest(seconds + id).substring(12, 16);
-        url = "https://22.400400.icu:9003/api/download/" + (image ? "image" : "music")
+        String host = backup ? "23.40012122.xyz" : "11.40012122.xyz";
+        url = "https://" + host + ":9000/api/download/" + (image ? "image" : "music")
             + "?id=" + id + "&timestamp=" + seconds + "&code=" + checksum;
         headers.put("appid", "hymn");
         headers.put("timestamp", String.valueOf(now));
@@ -51,7 +52,16 @@ final class MediaSource {
         }
     }
 
-    String score() throws IOException {
+    static String score(int id) throws IOException {
+        try {
+            return new MediaSource(String.valueOf(id), true, false).downloadScore();
+        } catch (IOException error) {
+            if (Thread.currentThread().isInterrupted()) throw error;
+            return new MediaSource(String.valueOf(id), true, true).downloadScore();
+        }
+    }
+
+    private String downloadScore() throws IOException {
         HttpURLConnection request = (HttpURLConnection)new URL(url).openConnection();
         headers.forEach(request::setRequestProperty);
         request.setConnectTimeout(8000);
@@ -64,10 +74,16 @@ final class MediaSource {
                 byte[] block = new byte[16384];
                 int count;
                 while ((count = stream.read(block)) != -1) {
-                    if (Thread.interrupted() || bytes.size() + count > 10000000) throw new IOException();
+                    if (Thread.currentThread().isInterrupted() || bytes.size() + count > 10000000) throw new IOException();
                     bytes.write(block, 0, count);
                 }
-                return Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP);
+                byte[] image = bytes.toByteArray();
+                if (image.length < 8) throw new IOException("Incomplete score image");
+                boolean png = image[0] == (byte)0x89 && image[1] == 'P' && image[2] == 'N' && image[3] == 'G';
+                boolean jpeg = image[0] == (byte)0xff && image[1] == (byte)0xd8 && image[2] == (byte)0xff;
+                boolean gif = image[0] == 'G' && image[1] == 'I' && image[2] == 'F' && image[3] == '8';
+                if (!png && !jpeg && !gif) throw new IOException("Invalid score image");
+                return Base64.encodeToString(image, Base64.NO_WRAP);
             }
         } finally {
             request.disconnect();

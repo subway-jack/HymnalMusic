@@ -65,7 +65,7 @@ public final class MainActivity extends Activity {
         fetch = scores.submit(() -> {
             String data;
             try {
-                data = new MediaSource(String.valueOf(id), true).score();
+                data = MediaSource.score(id);
             } catch (Exception e) {
                 data = "";
             }
@@ -130,10 +130,12 @@ public final class MainActivity extends Activity {
                         case "play":
                             startForegroundService(new Intent(MainActivity.this, PlaybackService.class)
                                 .putExtra("station", event.optString("station"))
+                                .putExtra("reserve", event.optString("reserve", "[]"))
                                 .putExtra("items", event.getJSONArray("items").toString()));
                             break;
                         case "append":
-                            if (player != null) player.append(event.getString("station"), event.getInt("last"), event.getJSONArray("items"));
+                            if (player != null) player.append(event.getString("station"), event.getInt("last"),
+                                event.getJSONArray("items"), event.optJSONArray("reserve"));
                             break;
                         case "endRadio": if (player != null) player.endRadio(); break;
                         case "jump":

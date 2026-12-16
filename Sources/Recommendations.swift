@@ -13,7 +13,7 @@ struct ListeningScene: Decodable, Identifiable {
     }()
 }
 
-struct SongRecommendation: Identifiable {
+struct SongRecommendation: Identifiable, Codable {
     let song: Hymn
     let reason: String
     var id: Int { song.id }
@@ -27,6 +27,7 @@ struct ListeningPreferences {
     var unavailable: Set<String> = []
     var skipped: [Int] = []
     var completed: [Int] = []
+    var recommended: [Int] = []
 }
 
 /// Keep the content index in memory. Availability is checked again for each mix.
@@ -77,18 +78,22 @@ actor SongRecommender {
         }
     }
 
-    private typealias Vector = [Feature: Double]
+    private typealias Term = (feature: Int, weight: Double)
+
+    private struct Identity {
+        let recording: Int
+        let title: String
+    }
 
     private struct Track {
         let song: Hymn
         let title: String
+        var identity: Identity { Identity(recording: song.vocalID, title: title) }
         let sceneText: String
-        var vector: Vector
+        let hasSourceTitle: Bool
+        var vector: [Term]
 
-        init(_ song: Hymn, metadata: HymnMetadata?, lyrics: String?) {
-            self.song = song
-            title = AudioDownloads.normalized(song.versionTitle.base)
-            sceneText = ([song.name] + (metadata?.tags ?? [])).joined(separator: "\n")
+        static func signals(_ song: Hymn, title: String, metadata: HymnMetadata?, lyrics: String?) -> [Feature: Int] {
             var signals = [Feature.book(song.bookID)]
             if !song.category.isEmpty { signals.append(.section(song.bookID, song.category)) }
             if let id = metadata?.albumID, id.hasPrefix("album:") { signals.append(.album(id)) }
@@ -109,73 +114,172 @@ actor SongRecommender {
                     }
                 }
             }
-            vector = signals.reduce(into: [:]) { counts, signal in counts[signal, default: 0] += 1 }
+            return signals.reduce(into: [:]) { counts, signal in counts[signal, default: 0] += 1 }
         }
-    }
 
-    private static func normalized(_ vector: Vector) -> Vector {
-        let length = sqrt(vector.values.reduce(0) { $0 + $1 * $1 })
-        guard length > 0 else { return [:] }
-        return vector.mapValues { $0 / length }
+        mutating func normalize(factors: [Double]) {
+            vector.removeAll { factors[$0.feature] == 0 }
+            var squaredLength = 0.0
+            for i in vector.indices {
+                let weight = vector[i].weight * factors[vector[i].feature]
+                vector[i].weight = weight
+                squaredLength += weight * weight
+            }
+            let length = sqrt(squaredLength)
+            if length > 0 {
+                for i in vector.indices { vector[i].weight /= length }
+            }
+        }
     }
 
     // Sparse TF-IDF with square-root term frequencies, smoothed IDF and field weights.
-    // See Recommenders' TfidfRecommender and implicit.nearest_neighbours.tfidf_weight.
-    private func indexSongs(_ songs: [Hymn]) -> [Int: Track] {
+    // Intern repeated words once. Only compact (feature ID, weight) pairs survive
+    // per track, and the temporary lookup table is released after indexing.
+    private func indexSongs(_ songs: [Hymn]) {
+        indexedBooks = nil
+        discoveryOffsets.removeAll()
+        index.removeAll()
+        features.removeAll()
         let lyrics = database.indexedLyrics(ids: songs.map(\.id))
-        var tracks: [Int: Track] = [:]
-        var frequency: [Feature: Int] = [:]
+        var vocabulary: [Feature: Int] = [:]
+        var frequency: [Int] = []
         for song in songs {
-            if Task.isCancelled { return [:] }
-            let track = Track(song, metadata: database.metadata(song), lyrics: lyrics[song.id])
-            for signal in track.vector.keys { frequency[signal, default: 0] += 1 }
-            tracks[song.id] = track
-        }
-        let count = Double(tracks.count)
-        for id in tracks.keys {
-            guard var track = tracks[id] else { continue }
-            var weights = Vector()
-            for (signal, occurrences) in track.vector {
-                let documents = Double(frequency[signal] ?? 0)
-                if case .lyric = signal, documents < 2 { continue }
-                let idf = 1 + log((count + 1) / (documents + 1))
-                weights[signal] = signal.weight * sqrt(occurrences) * idf
+            if Task.isCancelled { return }
+            let title = AudioDownloads.normalized(song.versionTitle.base)
+            let metadata = database.metadata(song)
+            let sceneText = ([song.name] + (metadata?.tags ?? [])).joined(separator: "\n")
+            let counts = Track.signals(song, title: title, metadata: metadata, lyrics: lyrics[song.id])
+            let vector: [Term] = counts.map { signal, occurrences in
+                let id = vocabulary[signal] ?? features.count
+                if id == features.count {
+                    vocabulary[signal] = id
+                    features.append(signal)
+                    frequency.append(0)
+                }
+                frequency[id] += 1
+                return (id, sqrt(Double(occurrences)))
             }
-            track.vector = Self.normalized(weights)
-            tracks[id] = track
+            index[song.id] = Track(song: song, title: title, sceneText: sceneText,
+                                   hasSourceTitle: metadata?.provenance["title"] != nil, vector: vector)
         }
-        return tracks
+        let count = Double(index.count)
+        let factors = features.enumerated().map { id, signal -> Double in
+            let documents = Double(frequency[id])
+            if case .lyric = signal, documents < 2 { return 0 }
+            return signal.weight * (1 + log((count + 1) / (documents + 1)))
+        }
+        for song in songs { index[song.id]?.normalize(factors: factors) }
     }
 
     private let database: HymnDatabase
     private let books: [HymnBook]
     private var index: [Int: Track] = [:]
-    private var indexedBooks = Set<Int>()
+    private var features: [Feature] = []
+    private var indexedBooks: Set<Int>?
     private var discovery: [String: [Int: [Int]]] = [:]
+    private var discovered: [Int: Identity] = [:]
+    private var recentIDs: [Int] = []
+    private var recentTitles: [String: Int] = [:]
+    private var recentRecordings: [Int: Int] = [:]
+    private var recentFiles: [URL: Int] = [:]
+    private var indexedFiles: [Int: URL] = [:]
+    private var discoveryOffsets: [String: [Int: Int]] = [:]
 
     init(database: HymnDatabase, books: [HymnBook]) {
         self.database = database
         self.books = books
     }
 
+    private func identity(_ id: Int) -> Identity? {
+        index[id]?.identity ?? discovered[id]
+    }
+
+    // Share lookups between discovery and history. At the end of a rotation
+    // many books contain only other versions of titles already encountered.
+    private func loadIdentities(_ ids: [Int]) {
+        let missing = ids.filter { index[$0] == nil && discovered[$0] == nil }
+        for offset in stride(from: 0, to: missing.count, by: 500) {
+            if Task.isCancelled { return }
+            let batch = Array(missing[offset...].prefix(500))
+            for song in database.songs(ids: batch, limit: batch.count) {
+                discovered[song.id] = Identity(recording: song.vocalID,
+                                                title: AudioDownloads.normalized(song.versionTitle.base))
+            }
+        }
+    }
+
+    // Ages count from the oldest entry. A newly accepted page prepends IDs,
+    // so the existing ages and the already-seen prefix of each book stay valid.
+    private func updateHistory(_ recent: [Int], files: [Int: URL]) {
+        let sameFiles = files == indexedFiles
+        let extendsHistory = sameFiles && recent.suffix(recentIDs.count).elementsEqual(recentIDs)
+        let retained = extendsHistory ? recentIDs.count : 0
+        let additions = recent.prefix(recent.count - retained)
+        loadIdentities(Array(additions))
+        guard !Task.isCancelled else { return }
+        if !extendsHistory {
+            // A repeat moves an ID to the front. Its rank changes but the
+            // book prefixes remain seen unless an ID or a file disappeared.
+            if !discoveryOffsets.isEmpty && (!sameFiles || !Set(recent).isSuperset(of: recentIDs)) {
+                discoveryOffsets.removeAll()
+            }
+            recentTitles.removeAll(keepingCapacity: true)
+            recentRecordings.removeAll(keepingCapacity: true)
+            recentFiles.removeAll(keepingCapacity: true)
+            indexedFiles = files
+        }
+        for (offset, id) in additions.reversed().enumerated() {
+            guard let item = identity(id) else { continue }
+            let age = retained + offset + 1
+            recentTitles[item.title] = age
+            if item.recording > 0 { recentRecordings[item.recording] = age }
+            if let file = files[id] { recentFiles[file] = age }
+        }
+        recentIDs = recent
+    }
+
+    func page(preferences: ListeningPreferences, downloads: [Hymn], seed: Hymn? = nil,
+              replacing: Set<Int> = [], scene: ListeningScene? = nil,
+              avoiding queued: [Hymn] = [], recentQueue: [Hymn] = []) -> [SongRecommendation] {
+        // Exclude the actual upcoming queue at all times. In a small collection,
+        // relax the back stack and then skips before running out of music.
+        let avoid = recentQueue.isEmpty ? queued : recentQueue
+        var result = mix(preferences: preferences, downloads: downloads, seed: seed,
+                         replacing: replacing, scene: scene, avoiding: avoid)
+        if result.isEmpty, avoid.count > queued.count {
+            result = mix(preferences: preferences, downloads: downloads, seed: seed,
+                         replacing: replacing, scene: scene, avoiding: queued)
+        }
+        if result.isEmpty, !preferences.skipped.isEmpty {
+            var relaxed = preferences
+            relaxed.skipped = []
+            result = mix(preferences: relaxed, downloads: downloads, seed: seed,
+                         replacing: replacing, scene: scene, avoiding: queued)
+        }
+        return result
+    }
+
     func mix(preferences: ListeningPreferences, downloads: [Hymn], seed: Hymn? = nil,
              replacing: Set<Int> = [], limit: Int = 12, scene: ListeningScene? = nil,
              avoiding: [Hymn] = []) -> [SongRecommendation] {
         guard limit > 0, !Task.isCancelled else { return [] }
-        var scope = Set(books.map(\.id))
-        if let seed { scope.insert(seed.bookID) }
+        var scope = preferences.localOnly ? [] : Set(books.map(\.id))
+        if let seed, !preferences.localOnly { scope.insert(seed.bookID) }
         let files = Dictionary(downloads.compactMap { song in
             database.audioURL(song).map { (song.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
-        let personal = preferences.favorites.union(preferences.plays).union(files.keys)
-        let missing = personal.subtracting(index.keys)
-        if indexedBooks != scope || !missing.isEmpty {
+        var personal = preferences.favorites.union(preferences.plays).union(files.keys)
+        // Offline ranking needs the playable files and taste anchors only.
+        if preferences.localOnly {
+            personal.formUnion(preferences.completed.prefix(20))
+            if let seed { personal.insert(seed.id) }
+        }
+        if indexedBooks != scope || personal.contains(where: { index[$0] == nil }) {
             var songs = scope.flatMap { database.songs(bookID: $0, limit: Int.max) }
             let extra = personal.subtracting(songs.map(\.id))
             if !extra.isEmpty { songs += database.songs(ids: Array(extra), limit: extra.count) }
-            let updated = indexSongs(songs)
+            indexSongs(songs)
             guard !Task.isCancelled else { return [] }
-            index = updated
             indexedBooks = scope
         }
 
@@ -185,12 +289,19 @@ actor SongRecommender {
         for (position, id) in preferences.plays.enumerated() {
             strengths[id, default: 0] += 1 / (1 + Double(position) / 12)
         }
-        var profile = Vector()
-        for (id, strength) in strengths where !preferences.hidden.contains(id) {
-            guard let track = index[id] else { continue }
-            for (feature, weight) in track.vector { profile[feature, default: 0] += weight * sqrt(strength) }
+        var affinity = [Double](repeating: 0, count: features.count)
+        if let seed, let track = index[seed.id] {
+            for term in track.vector { affinity[term.feature] = term.weight }
+        } else {
+            for (id, strength) in strengths where !preferences.hidden.contains(id) {
+                guard let track = index[id] else { continue }
+                for term in track.vector { affinity[term.feature] += term.weight * sqrt(strength) }
+            }
+            let length = sqrt(affinity.reduce(0) { $0 + $1 * $1 })
+            if length > 0 {
+                for i in affinity.indices { affinity[i] /= length }
+            }
         }
-        let affinity = seed.flatMap { index[$0.id]?.vector } ?? Self.normalized(profile)
         var semantic: [Int: Double] = [:]
         if let graph = Self.neighbors {
             let anchors = seed.map { [$0.id: 3.0] } ?? strengths
@@ -205,28 +316,40 @@ actor SongRecommender {
             }
         }
 
-        let recent = Set(preferences.plays.prefix(12))
-        var ranked: [(track: Track, score: Double, reason: String, redundancy: Double)] = []
-        let seedTitle = seed.flatMap { index[$0.id]?.title }
-        var previousTitles = Set(replacing.compactMap { index[$0]?.title })
-        let outsideIndex = replacing.subtracting(index.keys)
-        for song in database.songs(ids: Array(outsideIndex), limit: outsideIndex.count) {
-            previousTitles.insert(AudioDownloads.normalized(song.versionTitle.base))
+        let blocked = preferences.hidden.union(preferences.skipped.prefix(24))
+        // Rank fresh choices first, even when an old favorite has a high affinity.
+        // For small libraries relax the oldest recommendations before the latest plays.
+        var seenPlays = Set<Int>()
+        let plays = preferences.plays.filter { seenPlays.insert($0).inserted }.prefix(48)
+        let extra = replacing.isEmpty ? [] : Array(replacing.subtracting(preferences.recommended))
+        updateHistory(extra + preferences.recommended + plays, files: files)
+        loadIdentities(Array(blocked))
+        if Task.isCancelled { return [] }
+        func recency(_ id: Int, _ item: Identity) -> Int {
+            let recording = recentRecordings[item.recording] ?? 0
+            return max(recentTitles[item.title] ?? 0, recording, files[id].flatMap { recentFiles[$0] } ?? 0)
         }
-        let skipped = Set(preferences.skipped.prefix(24))
+
+        var ranked: [(track: Track, recency: Int, score: Double, reason: String, redundancy: Double)] = []
+        let seedTitle = seed.flatMap { index[$0.id]?.title }
         // A recording can appear in multiple books. Never use a title to transfer preferences.
         var usedFiles = Set<URL>()
         var usedRecordings = Set<Int>()
-        func remember(_ song: Hymn) {
-            if let file = files[song.id] { usedFiles.insert(file) }
-            if song.book != "小羊诗歌", song.vocalID > 0 { usedRecordings.insert(song.vocalID) }
+        func remember(_ id: Int, _ recording: Int) {
+            if let file = files[id] { usedFiles.insert(file) }
+            if recording > 0 { usedRecordings.insert(recording) }
         }
-        if let seed { remember(seed) }
-        for song in avoiding { remember(song) }
-        let blocked = preferences.hidden.union(skipped)
-        for id in blocked { if let track = index[id] { remember(track.song) } }
-        for song in database.songs(ids: Array(blocked.subtracting(index.keys)), limit: blocked.count) { remember(song) }
+        if let seed { remember(seed.id, seed.vocalID) }
+        for song in avoiding { remember(song.id, song.vocalID) }
+        for id in blocked { if let item = identity(id) { remember(id, item.recording) } }
         var titles = Set(avoiding.map { AudioDownloads.normalized($0.versionTitle.base) })
+        func available(_ id: Int, _ item: Identity) -> Bool {
+            if titles.contains(item.title) { return false }
+            if let file = files[id], usedFiles.contains(file) { return false }
+            return !usedRecordings.contains(item.recording)
+        }
+        let explore = seed == nil && !preferences.localOnly && limit >= 5
+        var repeats: [(age: Int, id: Int)] = []
         for track in index.values {
             if Task.isCancelled { return [] }
             let song = track.song
@@ -237,16 +360,20 @@ actor SongRecommender {
             if !offline {
                 guard !preferences.localOnly, AudioDownloads.supports(song),
                       !preferences.unavailable.contains("\(song.id)-vocal") else { continue }
-                if song.book == "小羊诗歌", database.metadata(song)?.provenance["title"] == nil { continue }
+                if song.book == "小羊诗歌", song.vocalID <= 0, !track.hasSourceTitle { continue }
+            }
+            let age = recency(song.id, track.identity)
+            if explore && age > 0 {
+                repeats.append((age, song.id))
+                continue
             }
             var best = 0.0
             var score = 0.0
             var reason = offline ? "已下载，可离线听" : "来自常用歌本"
             for (feature, weight) in track.vector {
-                guard let amount = affinity[feature] else { continue }
-                let match = weight * amount
+                let match = weight * affinity[feature]
                 score += match
-                if match > best { best = match; reason = feature.reason }
+                if match > best { best = match; reason = features[feature].reason }
             }
             if let bonus = semantic[song.id] {
                 score += bonus
@@ -257,51 +384,62 @@ actor SongRecommender {
             } else if seed == nil && strengths[song.id] != nil {
                 reason = "你听过的诗歌"
             }
-            if offline { score += 0.06 }
-            if recent.contains(song.id) { score -= 1.1 }
-            if previousTitles.contains(track.title) { score -= 2 }
+            if offline { score += strengths.isEmpty && seed == nil ? 0.01 : 0.06 }
             if let scene { reason = scene.name }
-            ranked.append((track, score + Double.random(in: 0..<0.04), reason, 0))
+            ranked.append((track, age, score + Double.random(in: 0..<0.04), reason, 0))
         }
         // Greedy maximal marginal relevance (MMR). Keep a running maximum,
         // rather than materializing a song-by-song similarity matrix.
         var result: [SongRecommendation] = []
-        var previous = Vector()
+        var bookCounts: [Int: Int] = [:]
+        var previous = [Double](repeating: 0, count: features.count)
         // With no taste history, give each book an equal chance to open.
         let openingBook = seed == nil && strengths.isEmpty
-            ? Set(ranked.filter { !titles.contains($0.track.title) && !previousTitles.contains($0.track.title) }
+            ? Set(ranked.filter { !titles.contains($0.track.title) && $0.recency == 0 }
                 .map { $0.track.song.bookID }).randomElement() : nil
         while result.count < limit && !ranked.isEmpty {
             if Task.isCancelled { return [] }
             var winner: Int?
-            var best = -Double.infinity
+            // Keep a local opener available for quick play without recycling a recent song.
+            let preferLocal = seed == nil && result.count == 1 && files[result[0].id] == nil
+            var best = (Int.max, Int.max, Double.infinity)
             for position in ranked.indices {
                 let row = ranked[position]
-                if titles.contains(row.track.title) { continue }
                 let song = row.track.song
-                if let file = files[song.id], usedFiles.contains(file) { continue }
-                if song.book != "小羊诗歌", usedRecordings.contains(song.vocalID) { continue }
-                if !previous.isEmpty {
-                    let similarity = row.track.vector.reduce(0.0) { $0 + $1.value * (previous[$1.key] ?? 0) }
+                guard available(song.id, row.track.identity) else { continue }
+                if !result.isEmpty {
+                    let similarity = row.track.vector.reduce(0.0) { $0 + $1.weight * previous[$1.feature] }
                     ranked[position].redundancy = max(row.redundancy, similarity)
                 }
                 let repeatBook = result.last?.song.bookID == row.track.song.bookID
                 let opener = result.isEmpty && openingBook == song.bookID
-                let adjusted = 0.75 * row.score - 0.25 * ranked[position].redundancy - (repeatBook ? 0.04 : 0) + (opener ? 0.2 : 0)
-                if adjusted > best { best = adjusted; winner = position }
+                let bookPenalty = Double(bookCounts[song.bookID, default: 0]) * 0.035 + (repeatBook ? 0.04 : 0)
+                let adjusted = 0.75 * row.score - 0.25 * ranked[position].redundancy - bookPenalty + (opener ? 0.2 : 0)
+                let priority = (row.recency, preferLocal && files[song.id] == nil ? 1 : 0, -adjusted)
+                if priority < best {
+                    best = priority
+                    winner = position
+                }
             }
             guard let winner else { break }
             let row = ranked[winner]
+            bookCounts[row.track.song.bookID, default: 0] += 1
             titles.insert(row.track.title)
-            remember(row.track.song)
-            previous = row.track.vector
+            remember(row.track.song.id, row.track.song.vocalID)
+            if let last = result.last, let track = index[last.id] {
+                for term in track.vector { previous[term.feature] = 0 }
+            }
+            for term in row.track.vector { previous[term.feature] = term.weight }
             result.append(SongRecommendation(song: row.track.song, reason: row.reason))
         }
-        guard seed == nil, !preferences.localOnly, limit >= 5, !Task.isCancelled else { return result }
+        guard explore, !Task.isCancelled else { return result }
         let key = scene?.id ?? "all"
         if discovery[key] == nil {
-            let ids = database.discoveryIDs(terms: scene?.terms ?? [])
+            // Keep a random order per book for this session. Recent titles
+            // and recordings advance the selection without reshuffling the catalog.
+            var ids = database.discoveryIDs(terms: scene?.terms ?? [])
             guard !Task.isCancelled else { return [] }
+            for book in Array(ids.keys) { ids[book]?.shuffle() }
             discovery[key] = ids
         }
         guard let pool = discovery[key] else { return result }
@@ -311,26 +449,81 @@ actor SongRecommender {
             candidates.removeAll { $0 == book }
             candidates.insert(book, at: 0)
         }
-        let required = min(limit, max(2, limit - result.count))
-        let avoidIDs = blocked.union(replacing).union(preferences.plays.prefix(12))
-        var inserted = 0
-        for book in candidates.prefix(32) {
-            if Task.isCancelled { return [] }
-            guard let ids = pool[book] else { continue }
-            let samples = Set((0..<6).compactMap { _ in ids.randomElement() }).subtracting(avoidIDs)
-            let songs = database.songs(ids: Array(samples), limit: samples.count).shuffled()
-            guard let pick = songs.first(where: { song in
-                let title = AudioDownloads.normalized(song.versionTitle.base)
-                return !titles.contains(title) && !previousTitles.contains(title) && !usedRecordings.contains(song.vocalID)
-                    && !preferences.unavailable.contains("\(song.id)-vocal") && AudioDownloads.supports(song)
-                    && !(files[song.id].map { usedFiles.contains($0) } ?? false)
-            }) else { continue }
-            remember(pick)
-            titles.insert(AudioDownloads.normalized(pick.versionTitle.base))
-            let slot = min(result.count, inserted == 0 ? 4 : 9)
-            result.insert(SongRecommendation(song: pick, reason: scene?.name ?? "发现其他歌本"), at: slot)
-            inserted += 1
-            if inserted == required { break }
+        let required = max(2, limit - result.count)
+        var fresh: [Int] = []
+        // Take one per book for variety, then revisit productive books before
+        // allowing any repeat, even when all remaining songs are in one book.
+        while !candidates.isEmpty && fresh.count < required {
+            var nextBooks: [Int] = []
+            for book in candidates {
+                guard !Task.isCancelled else { return [] }
+                guard let ids = pool[book] else { continue }
+                var start = discoveryOffsets[key]?[book] ?? 0
+                search: for offset in stride(from: start, to: ids.count, by: 12) {
+                    if Task.isCancelled { return [] }
+                    let batch = Array(ids[offset...].prefix(12))
+                    loadIdentities(batch)
+                    for (position, id) in batch.enumerated() {
+                        guard let item = identity(id) else { continue }
+                        if recency(id, item) > 0 {
+                            if offset + position == start { start += 1 }
+                            continue
+                        }
+                        // A queued, hidden or tentative pick can become eligible
+                        // on the next request. Only accepted history advances start.
+                        guard !blocked.contains(id), available(id, item),
+                              preferences.unavailable.isEmpty || !preferences.unavailable.contains("\(id)-vocal")
+                        else { continue }
+                        remember(id, item.recording)
+                        titles.insert(item.title)
+                        fresh.append(id)
+                        nextBooks.append(book)
+                        break search
+                    }
+                }
+                discoveryOffsets[key, default: [:]][book] = start
+                if fresh.count == required { break }
+            }
+            candidates = nextBooks
+        }
+        // Only keep IDs while rotating older titles across all books. The
+        // discovery query already restricts candidates to valid vocal IDs.
+        var rotated: [Int] = []
+        let remaining = limit - result.count - fresh.count
+        if remaining > 0 {
+            // Only the exhausted rotation needs older entries, including the
+            // prefixes skipped above. All these identities are already loaded.
+            for (book, ids) in pool where !scope.contains(book) {
+                guard !Task.isCancelled else { return [] }
+                for id in ids where !personal.contains(id) && !blocked.contains(id) {
+                    guard let item = identity(id),
+                          preferences.unavailable.isEmpty || !preferences.unavailable.contains("\(id)-vocal")
+                    else { continue }
+                    let age = recency(id, item)
+                    if age > 0 { repeats.append((age, id)) }
+                }
+            }
+            repeats.sort { $0.age < $1.age }
+            for (_, id) in repeats {
+                guard let item = identity(id), available(id, item) else { continue }
+                remember(id, item.recording)
+                titles.insert(item.title)
+                rotated.append(id)
+                if rotated.count == remaining { break }
+            }
+        }
+        // Materialize just the selected page, in recommendation order.
+        let ids = fresh + rotated
+        let songs = database.songs(ids: ids, limit: ids.count)
+        let selected = Dictionary(uniqueKeysWithValues: songs.map { ($0.id, $0) })
+        for (offset, id) in fresh.enumerated() {
+            guard let song = selected[id] else { continue }
+            let slot = min(result.count, offset == 0 ? 4 : 9)
+            result.insert(SongRecommendation(song: song, reason: scene?.name ?? "发现其他歌本"), at: slot)
+        }
+        for id in rotated {
+            guard let song = selected[id] else { continue }
+            result.append(SongRecommendation(song: song, reason: scene?.name ?? "再次发现"))
         }
         return Array(result.prefix(limit))
     }

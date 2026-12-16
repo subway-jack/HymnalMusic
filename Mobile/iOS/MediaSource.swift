@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import AVFoundation
 
 enum MediaSource {
     // The public client protocol mirrors Scripts/hymnal_service.py.
@@ -7,7 +8,7 @@ enum MediaSource {
         Insecure.MD5.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func request(id: Int, image: Bool) throws -> URLRequest {
+    private static func request(id: Int, image: Bool, backup: Bool) throws -> URLRequest {
         guard id > 0 && id < Int32.max else { throw URLError(.badURL) }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
@@ -17,7 +18,8 @@ enum MediaSource {
         let seconds = Int(date.timeIntervalSince(epoch))
         let code = digest("\(seconds)\(id)").dropFirst(12).prefix(4)
         let kind = image ? "image" : "music"
-        let base = "https://22.400400.icu:9003/api/download/\(kind)"
+        let host = backup ? "23.40012122.xyz" : "11.40012122.xyz"
+        let base = "https://\(host):9000/api/download/\(kind)"
         guard let url = URL(string: "\(base)?id=\(id)&timestamp=\(seconds)&code=\(code)") else {
             throw URLError(.badURL)
         }
@@ -29,12 +31,26 @@ enum MediaSource {
     }
 
     static func score(_ id: Int) async throws -> String {
-        let (bytes, response) = try await URLSession.shared.data(for: request(id: id, image: true))
-        guard (response as? HTTPURLResponse)?.statusCode == 200, bytes.count <= 10_000_000,
-              bytes.starts(with: [0x89, 0x50, 0x4e, 0x47]) || bytes.starts(with: [0xff, 0xd8]) else {
-            throw URLError(.cannotDecodeContentData)
+        try await withBackup { backup in
+            let query = try request(id: id, image: true, backup: backup)
+            let (bytes, response) = try await URLSession.shared.data(for: query)
+            guard response.url == query.url, (response as? HTTPURLResponse)?.statusCode == 200,
+                  (8...10_000_000).contains(bytes.count), bytes.starts(with: [0x89, 0x50, 0x4e, 0x47]) ||
+                  bytes.starts(with: [0xff, 0xd8, 0xff]) || bytes.starts(with: Data("GIF8".utf8)) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            return bytes.base64EncodedString()
         }
-        return bytes.base64EncodedString()
+    }
+
+    private static func withBackup<T>(_ fetch: (Bool) async throws -> T) async throws -> T {
+        do { return try await fetch(false) }
+        catch is CancellationError { throw CancellationError() }
+        catch let error as URLError where error.code == .cancelled { throw error }
+        catch {
+            try Task.checkCancellation()
+            return try await fetch(true)
+        }
     }
 
     // AVPlayer streams the public MP3s. The other service requires custom request
@@ -48,40 +64,54 @@ enum MediaSource {
         let files = FileManager.default
         let folder = URL.cachesDirectory.appendingPathComponent("Recordings", isDirectory: true)
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = folder.appendingPathComponent("\(id).mp3")
-        if files.fileExists(atPath: target.path) {
+        for ext in ["mp3", "m4a"] {
+            let target = folder.appendingPathComponent("\(id).\(ext)")
+            guard files.fileExists(atPath: target.path) else { continue }
             try? files.setAttributes([.modificationDate: Date()], ofItemAtPath: target.path)
             return target
         }
-        let (file, response) = try await download(id, preloading: preloading)
+        let (file, ext) = try await withBackup { backup in
+            var query = try request(id: id, image: false, backup: backup)
+            if preloading {
+                query.allowsCellularAccess = false
+                query.allowsExpensiveNetworkAccess = false
+                query.allowsConstrainedNetworkAccess = false
+            }
+            return try await download(query)
+        }
         defer { try? files.removeItem(at: file) }
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        let prefix = try handle.read(upToCount: 3) ?? Data()
-        guard (response as? HTTPURLResponse)?.statusCode == 200, (1024...60_000_000).contains(size),
-              prefix == Data("ID3".utf8) || (prefix.count >= 2 && prefix[0] == 255 && prefix[1] & 224 == 224) else {
-            throw URLError(.cannotDecodeContentData)
-        }
         try Task.checkCancellation()
-        try files.moveItem(at: file, to: target)
+        let target = folder.appendingPathComponent("\(id).\(ext)")
+        do { try files.moveItem(at: file, to: target) }
+        catch CocoaError.fileWriteFileExists { return target }
         trim(folder, keeping: target, budget: 100_000_000 - size)
         return target
     }
 
-    private static func download(_ id: Int, preloading: Bool) async throws -> (URL, URLResponse) {
-        if preloading {
-            var next = try request(id: id, image: false)
-            next.allowsCellularAccess = false
-            next.allowsExpensiveNetworkAccess = false
-            next.allowsConstrainedNetworkAccess = false
-            return try await URLSession.shared.download(for: next)
-        }
+    private static func download(_ query: URLRequest) async throws -> (URL, String) {
+        let (file, response) = try await URLSession.shared.download(for: query)
         do {
-            return try await URLSession.shared.download(for: request(id: id, image: false))
-        } catch let error as URLError where [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains(error.code) {
-            try await Task.sleep(nanoseconds: 900_000_000)
-            return try await URLSession.shared.download(for: request(id: id, image: false))
+            let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            let prefix = try handle.read(upToCount: 12) ?? Data()
+            guard response.url == query.url, (response as? HTTPURLResponse)?.statusCode == 200,
+                  (1024...60_000_000).contains(size), response.expectedContentLength < 0 || size == response.expectedContentLength else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            if prefix.starts(with: "ID3".utf8) || (prefix.count >= 2 && prefix[0] == 255 && prefix[1] & 224 == 224) {
+                return (file, "mp3")
+            }
+            // Some responses labeled audio/mpeg contain AAC in an MP4 container.
+            guard prefix.count == 12, prefix[4..<8].elementsEqual("ftyp".utf8),
+                  try AVAudioFile(forReading: file).length > 0 else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            return (file, "m4a")
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
         }
     }
 
@@ -89,7 +119,7 @@ enum MediaSource {
         let files = FileManager.default
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
         let recordings = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))) ?? []
-        let others = recordings.filter { $0.lastPathComponent != current.lastPathComponent && $0.pathExtension == "mp3" }
+        let others = recordings.filter { $0 != current && ["mp3", "m4a"].contains($0.pathExtension) }
         let dated = others.map { ($0, try? $0.resourceValues(forKeys: keys)) }
         var remaining = budget
         for (url, values) in dated.sorted(by: {

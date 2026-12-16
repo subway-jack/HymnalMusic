@@ -6,10 +6,10 @@
 
 桌面安装包内置 342 本歌本的目录，共 145,139 条记录。打开后点「随便听听」就能开始选歌，音频和歌谱按需联网获取。[全部版本](https://github.com/subway-jack/HymnalMusic/releases)
 
-- **macOS 0.12.2** 适用于 Apple Silicon 和 macOS 14 及以上版本。打开磁盘映像，将「诗歌本 Music」拖到「应用程序」。已有导入曲库的用户会优先使用本地数据。应用采用临时签名，尚未经过 Apple 公证。[下载 DMG](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-macOS-arm64.dmg)
-- **Windows 0.1.1** 适用于 Windows 10 22H2 和 Windows 11 x64。双击安装，完成后可从桌面或开始菜单打开。安装程序会按需联网安装 Microsoft Edge WebView2 运行时。安装包尚未签名。[下载 EXE](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Windows-x64-Setup.exe)
-- **Android 0.3.1** 适用于 Android 8 及以上版本，需使用支持原生 dialog 元素的系统 WebView。[下载 APK 测试包](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Android.apk)
-- **iOS 0.3.1** 解压后打开 `Mobile/iOS/HymnalMusic.xcodeproj`，在 Signing & Capabilities 选择自己的 Team 和设备，运行到 iOS 16 及以上版本的设备。[下载 Xcode 工程](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-iOS.zip)
+- **macOS 0.12.3** 适用于 Apple Silicon 和 macOS 14 及以上版本。打开磁盘映像，将「诗歌本 Music」拖到「应用程序」。已有导入曲库的用户会优先使用本地数据。应用采用临时签名，尚未经过 Apple 公证。[下载 DMG](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-macOS-arm64.dmg)
+- **Windows 0.1.2** 适用于 Windows 10 22H2 和 Windows 11 x64。双击安装，完成后可从桌面或开始菜单打开。安装程序会按需联网安装 Microsoft Edge WebView2 运行时。安装包尚未签名。[下载 EXE](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Windows-x64-Setup.exe)
+- **Android 0.3.2** 适用于 Android 8 及以上版本，需使用支持原生 dialog 元素的系统 WebView。[下载 APK 测试包](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-Android.apk)
+- **iOS 0.3.2** 解压后打开 `Mobile/iOS/HymnalMusic.xcodeproj`，在 Signing & Capabilities 选择自己的 Team 和设备，运行到 iOS 16 及以上版本的设备。[下载 Xcode 工程](https://github.com/subway-jack/HymnalMusic/releases/latest/download/HymnalMusic-iOS.zip)
 
 应用标志「展卷成歌」结合展开的歌本、旋律线与留白音符。可编辑母版、透明标志和 macOS 图标位于 [Assets/Brand](Assets/Brand/README.md)；`build.sh` 自动从 SVG 生成各尺寸并打包。单独更新图标可运行 `swift Scripts/build_brand.swift "$PWD"`。
 
@@ -114,7 +114,7 @@ zsh build.sh
 - 通过「导入当前版本音频」关联本地 MP3/M4A/WAV 等音频。导入过程保留音频原始字节。
 - 设置中选择缓存容量（默认 1 GB），当前官网录音可标为「保留离线」。
 
-## 手机测试版 0.3.1
+## 手机测试版 0.3.2
 
 在已导入曲库的仓库根目录运行 `python3 Mobile/prepare.py`，需 ImageMagick 和 ICU 的 `uconv`。该命令生成 `output/Mobile/Web`、图标、歌本覆盖表 `coverage.csv` 和统计 `coverage.json`。包内包含目录、已有的专题、封面、明确关联的音源和可选的推荐索引。音频和歌谱按需获取，收听记录和喜爱按设备保存。覆盖表中的歌词数量统计 Mac 源库按曲目 ID 匹配的歌词。
 
@@ -125,17 +125,19 @@ zsh build.sh
 ## 推荐与待播列表
 
 - Mac 和手机均可在「现在聆听」点「私人电台」，或选「晨更祷告」「安静敬拜」「疲惫时」「感恩赞美」「睡前安静」。场景按歌名和已有主题匹配，词表在 `Config/listening-scenes.json`。首次推荐会从有候选的常用歌本中随机选一本开场，联网模式下每批尽量留两个位置给其他歌本。
-- 电台会参考喜爱、听完和近期收听记录，暂时避开开头就跳过的曲目。待播剩 4 首时开始补歌。「结束电台」会保留已有队列。手机端由系统播放器执行连播，界面被系统挂起时先循环已有队列，恢复后继续补歌。
+- 「为你推荐」滑到底部会自动加载下一批，也可以点「换一批」重新浏览。选歌优先避开已推荐和近期听过的歌，识别同名版本和跨歌本共用的录音。推荐记录保存在本机，重启后继续生效。候选轮完后，优先补入较早推荐过的歌曲。
+- 「随便听听」「为你推荐」和电台在待播剩 4 首时开始补歌。选歌会参考喜爱、听完和近期收听记录，暂时避开开头就跳过的曲目。「结束电台」会保留已有队列。
+- 手机会为系统播放器准备最多 240 首备用曲目的信息，音频按需获取。界面被系统挂起且待播耗尽时，播放器从备用曲目中续播，轮完后重新打乱顺序。界面恢复后继续按收听反馈推荐。
 - 选好谱和演唱或伴奏，在看谱页点「记住搭配」。下次从首页「我的常用版本」直接打开，或从搜索结果进入。试听其他录音后可重新保存。在看谱页点「取消常用」或从首页移除。搭配只关联手选的两个条目，按本机保存。
 - 播放进入最后三分之一且剩余时间在 25 秒内时，准备下一首。Mac 在「设置」中可关闭预加载，单曲循环和本地队列会跳过预加载。Android 在非计费网络上预备播放器。iOS 预取原服务音频或读取官网 MP3 时长，遇到系统标记的高费用网络或低数据模式会跳过预加载。
 
 ### Mac 播放操作
 
 - 在「现在聆听」页点「随便听听」，或在应用内按 ⌘ + 回车。先从这批推荐里随机选一首，优先用本地录音，接着按待播列表连播。有其他选择时，再点一次会换首歌。「只听本地」同样生效。
-- 「现在聆听」展示前 6 首推荐。打开「为你推荐」（⌘4）可查看最多 12 首和每首的推荐理由，也能播放全部、换一批、隐藏歌曲或恢复推荐。
+- 「现在聆听」展示前 6 首推荐。打开「为你推荐」（⌘4）可向下浏览更多歌曲和推荐理由。点「无限连播」从第一首开始，点任意一首从该位置开始。这里也能换一批、隐藏歌曲或恢复推荐。
 - 点歌曲旁的「…」可选「相似连播」「下一首播放」或「加入队尾」。从正在播放的原唱开启相似连播会接着当前位置播放。待播列表按实际顺序显示，支持移除歌曲和切换随机播放。
 - 「最近播放」（⌘5）按实际收听排序。每次播放累计听满 10 秒或全曲的 75% 即记一次，暂停、缓冲和跳过的时间不计入。播放记录保留最近 100 次，列表按歌曲去重。记录和隐藏偏好按曲库路径分别保存在本机。
-- 推荐范围包括常用歌本、已有本地录音、喜爱和听过的曲目。相似连播还会考虑起始歌曲所在的歌本。浏览和换一批只读本地资料，播放时优先使用本地录音。「只听本地」限制新开的推荐和相似连播队列。关闭自动下载后，此限制自动生效。
+- 联网推荐从常用歌本、已有本地录音、喜爱和听过的曲目出发，继续从其他有演唱音源的歌本选歌。若剩余新歌集中在一本歌本里，同一批可从这本歌本选多首。相似连播会考虑起始歌曲所在的歌本。浏览和换一批只读本地资料，播放时优先使用本地录音。「只听本地」限制新开的推荐和相似连播队列。关闭自动下载后，此限制自动生效。
 
 Mac 用 Swift 在本机构建个人偏好和词频索引。歌名、歌本分类、明确的专辑关系、演唱者、主题和按歌曲 ID 绑定的歌词构成加权 TF-IDF 向量，余弦相似度衡量与起始歌曲或个人偏好的相关性。个人偏好参考喜爱、收听次数和时间顺序。选歌时用最大边际相关性（MMR）减少过于相近的结果，并对近期听过的歌曲降权。算法实现参考 [Recommenders](https://github.com/recommenders-team/recommenders/blob/main/recommenders/models/tfidf/tfidf_utils.py)、[implicit](https://github.com/benfred/implicit/blob/main/implicit/nearest_neighbours.py) 和 [LangChain](https://github.com/langchain-ai/langchain/blob/master/libs/core/langchain_core/vectorstores/utils.py)。
 
@@ -150,14 +152,14 @@ Mac 用 Swift 在本机构建个人偏好和词频索引。歌名、歌本分类
 ## 音频与空间
 
 - 本地音频直接交给 AVPlayer；公开官网音频通过单次 HTTPS 下载同时供播放和缓存使用。
-- 下载桥通过 127.0.0.1 上的随机端口和私有路径提供当前录音，支持 HTTP Range。文件大小已知时，播放器、解码校验与快速 AAC 编码共用下载中的数据。播放器显示进度和从发起下载起计算的平均速度。缓存只在整首传完并校验通过后写入，流式处理失败时用完整文件重试。
+- 下载桥通过 127.0.0.1 上的随机端口和私有路径提供当前录音，支持 HTTP Range。播放器根据文件头识别 MP3 和 M4A。已知大小的 MP3 可在播放时同步校验和转码，M4A 在下载完成后校验和处理。播放器显示下载进度和平均速度。缓存只在整首传完并校验通过后写入，流式处理失败时用完整文件重试。
 - 在「设置」的「音频下载与空间」中选择标准 AAC 128 kbps（默认）、节省空间 AAC 96 kbps 或原始音质。AAC 为有损压缩，只处理新下载且码率比目标高出 12 kbps 以上的音频。校验解码、时长和大小后才采用较小的转码文件。
 - 相同官网 URL 复用同一缓存文件；内容相同的下载也使用内容哈希复用。不同版本分别记录，不按歌名擅自共用录音。
 - 自动音频缓存上限可选 100 MB 至 5 GB，默认 1 GB。新下载超限时优先回收最久未使用的缓存。调低上限后可选「清理至上限」回收超出的部分，也可用「清理全部缓存」移除全部可回收音频。确认前会显示文件数、释放容量和预计剩余容量。确认时再次检查当前播放和离线保留标记，共享文件只计一次。手动导入与原曲库独立存放。
 - 在线播放缓冲偏好为 2 秒。重复点播同一首正在下载的录音会复用任务。渐进播放中断时最多自动重试两次，有强 ETag 且服务支持 Range 时从断点续传，否则重取并逐字节核对已下载的前缀。切歌会取消旧任务。
 - 容量上限仅针对 `AudioCache`，不包含原库、导入文件、歌谱、历史模型与当前下载临时文件。当前录音的临时原件在切换/退出后释放。
 
-原版歌本可按明确录音 ID 使用诗歌本音源服务；小羊保留官网适配器。请求时生成新的时间参数，持久化索引只保存稳定录音 ID；相同录音跨歌本共用缓存。`Scripts/hymnal_service.py` 负责受限的 HTTPS 下载和服务发布的备用线路发现，复用现有下载、校验与渐进播放机制。`./automate.sh sources` 可随时重新诊断，结果保存为 `Automation/sources.json`。
+原版歌本按明确的录音 ID 请求诗歌本音源。主线路连接失败时会尝试备用 HTTPS 线路，每次请求都生成新的时间参数。缓存按稳定的录音标识复用，同一录音跨歌本、跨线路共用文件。Mac 下载桥在两条线路都失败后，通过 `Scripts/hymnal_service.py` 刷新服务发布的线路列表。换线下载成功后，接下来的 15 分钟会优先使用该线路。音频和歌谱分别记录。小羊诗歌的官网 MP3 链接失效时，Mac 会重新读取歌曲页，找到新链接后重试。官网查不到所选版本时，Mac 会尝试曲库中该版本对应的原唱或伴奏 ID。`./automate.sh sources` 可随时重新诊断，结果保存为 `Automation/sources.json`。
 
 `./automate.sh recordings` 先核对在线目录中的歌本、歌曲 ID、标题、编号和版本，再查原服务关联录音，并进行 TLS/MP3 开头检查。结果通过 `hymn_service` 元数据 collector 发布到 `custom.hymn_audio`，原数据库保持只读；原有默认录音优先。多个关联演唱保留各自 ID 和演唱者，默认使用服务目录选中的可读取录音，否则使用第一份可读取关联录音。原服务也没有录音的条目继续列出缺失；同名其他歌本仅写入 `recording-candidates.csv` 供选择，不自动映射。应用“演唱版本”会标出本地、可下载和暂无音源，切换演唱保留当前歌谱。
 
@@ -206,6 +208,6 @@ zsh test.sh
 
 使用 Xcode Command Line Tools、SwiftUI、PDFKit、AVFoundation、Core Image 和系统 SQLite。音频校验/转码使用 `/opt/homebrew/bin/ffmpeg` 与 `ffprobe`。本机临时签名。
 
-默认签名构建产物位于 `~/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.2.app`，避免桌面同步服务在签名后追加 Finder 元数据。`HYMN_APP_OUTPUT` 可指定其他输出目录。构建的应用独立存放。
+默认签名构建产物位于 `~/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.3.app`，避免桌面同步服务在签名后追加 Finder 元数据。`HYMN_APP_OUTPUT` 可指定其他输出目录。构建的应用独立存放。
 
 测试覆盖真实库检索、音频解码与静音播放、独立收藏、常用搭配恢复、场景筛选、电台补歌、预加载请求复用、缓存去重与回收、渐进 Range 读取、批处理恢复、元数据覆盖规则、原谱自动下载、整页适配及阅读配色。测试使用临时目录保存可写状态，原版数据库只读。真实曲库测试需要本机已完成导入。

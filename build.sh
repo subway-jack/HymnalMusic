@@ -3,7 +3,7 @@ set -euo pipefail
 TASK_ROOT="${0:A:h}"
 # Desktop's file provider can attach FinderInfo after signing. Keep the signed
 # default artifact outside that managed directory; explicit output still works.
-APP_PATH="${HYMN_APP_OUTPUT:-$HOME/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.2.app}"
+APP_PATH="${HYMN_APP_OUTPUT:-$HOME/Library/Application Support/HymnalMusic/Build/诗歌本 Music 0.12.3.app}"
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" "$APP_PATH/Contents/Frameworks" "$TASK_ROOT/build"
 archive="$TASK_ROOT/build/Sparkle-2.11.0.tar.xz"
 digest=34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e
@@ -50,8 +50,8 @@ xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
 /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string 诗歌本 Music' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string HymnalMusic' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :CFBundlePackageType string APPL' "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.12.2' "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 123' "$APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleShortVersionString string 0.12.3' "$APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleVersion string 124' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :SUFeedURL string https://github.com/subway-jack/HymnalMusic/releases/latest/download/macOS.xml' "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $update_key" "$APP_PATH/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :SUEnableAutomaticChecks bool true' "$APP_PATH/Contents/Info.plist"

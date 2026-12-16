@@ -6,7 +6,7 @@ Unicode true
 !define EDGE "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Name "${NAME}"
-!define VERSION "0.1.1"
+!define VERSION "0.1.2"
 OutFile "HymnalMusic-Windows-${VERSION}-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\HymnalMusic"
 RequestExecutionLevel user

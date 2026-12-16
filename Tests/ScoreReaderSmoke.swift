@@ -8,7 +8,7 @@ final class ScoreSourceProtocol:URLProtocol,@unchecked Sendable {
     static let stateLock=NSLock()
     static var image=Data()
     static var counts:[Int:Int]=[:]
-    static var failOnce:Set<Int>=[]
+    static var failures:[Int:Int]=[:]
     static var delays:[Int:Double]=[:]
     private let stopLock=NSLock()
     private var stopped=false
@@ -20,7 +20,9 @@ final class ScoreSourceProtocol:URLProtocol,@unchecked Sendable {
         let id=Int(URLComponents(url:url,resolvingAgainstBaseURL:false)!.queryItems!.first {$0.name=="id"}!.value!)!
         let (data,fail,delay)=Self.stateLock.withLock {() -> (Data,Bool,Double) in
             Self.counts[id,default:0]+=1
-            return (Self.image,Self.failOnce.remove(id) != nil,Self.delays[id] ?? 0.1)
+            let fail = Self.failures[id, default: 0] > 0
+            if fail { Self.failures[id, default: 0] -= 1 }
+            return (Self.image, fail, Self.delays[id] ?? 0.1)
         }
         DispatchQueue.global().asyncAfter(deadline:.now()+delay) { [self] in
             guard !stopLock.withLock({stopped}) else {return}
@@ -190,15 +192,16 @@ enum ScoreReaderSmoke {
         print("PASS: corrupted original cache is rejected and explicit retry repairs the same content-addressed file")
 
         let retry=store.database!.songs(ids:[29600]).first!
-        ScoreSourceProtocol.stateLock.withLock {ScoreSourceProtocol.failOnce.insert(retry.id)}
+        ScoreSourceProtocol.stateLock.withLock {ScoreSourceProtocol.failures[retry.id] = 2}
         store.read(retry)
         try await wait {store.scoreErrors[retry.id] != nil && !store.fetchingScore}
         store.downloadScore(automatic:true)
-        precondition(ScoreSourceProtocol.count(retry.id) == 1 && !store.fetchingScore && store.message == nil)
+        precondition(ScoreSourceProtocol.count(retry.id) == 2 && !store.fetchingScore && store.message == nil)
+        ScoreSourceProtocol.stateLock.withLock {ScoreSourceProtocol.failures[retry.id] = 1}
         store.downloadScore()
         try await wait {store.readingScoreURL != nil && !store.fetchingScore}
-        precondition(ScoreSourceProtocol.count(retry.id) == 2 && store.scoreErrors[retry.id] == nil)
-        print("PASS: connection failure stops automatic retries, shows a local error and supports an explicit retry")
+        precondition(ScoreSourceProtocol.count(retry.id) == 4 && store.scoreErrors[retry.id] == nil)
+        print("PASS: both score routes can fail without looping, manual retry succeeds via backup")
 
         let slow=store.database!.songs(ids:[10846]).first!,fast=store.database!.songs(ids:[66548]).first!
         ScoreSourceProtocol.stateLock.withLock {ScoreSourceProtocol.delays[slow.id]=0.8}

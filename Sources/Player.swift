@@ -75,6 +75,7 @@ final class HymnPlayer: NSObject, ObservableObject {
     @Published private(set) var preloadingID: Int?
     @Published private(set) var radioTitle: String?
     private var previousRadioSongs: [Hymn] = []
+    private var waitingForNext = false
     private var failures = 0
     var preferredPairs: [Int: PreferredPair] = [:]
     var onRadioAdvance: (() -> Void)?
@@ -108,7 +109,7 @@ final class HymnPlayer: NSObject, ObservableObject {
             .combineLatest(item.publisher(for: \.status))
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak player, weak item] _ in
-                guard let self, let player, self.audio === player, let item else { return }
+                guard let self, let player, self.audio === player, let item, player.currentItem === item else { return }
                 if item.status == .failed {
                     self.handleFailure("音频暂时无法播放，请重试。")
                     return
@@ -120,11 +121,12 @@ final class HymnPlayer: NSObject, ObservableObject {
                 if item.duration.seconds.isFinite { self.duration = item.duration.seconds }
             }
         let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
-        let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
+        let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player, weak item] time in
             MainActor.assumeIsolated {
-                guard let self, let player, self.audio === player, time.seconds.isFinite else { return }
+                guard let self, let player, self.audio === player, let item, player.currentItem === item,
+                      time.seconds.isFinite else { return }
                 self.elapsed = time.seconds
-                if let length = player.currentItem?.duration.seconds, length.isFinite { self.duration = length }
+                if item.duration.seconds.isFinite { self.duration = item.duration.seconds }
                 let playing = player.timeControlStatus == .playing
                 if self.listening.advance(to: self.elapsed, duration: self.duration, playing: playing), let song = self.song {
                     self.failures = 0
@@ -137,6 +139,7 @@ final class HymnPlayer: NSObject, ObservableObject {
     }
 
     func stop() {
+        waitingForNext = false
         cancelPreload()
         downloadWork?.cancel(); downloadWork=nil
         progressObserver = nil
@@ -163,6 +166,7 @@ final class HymnPlayer: NSObject, ObservableObject {
     }
 
     func select(_ hymn: Hymn, play: Bool = false, queue: [Hymn]? = nil, localOnly: Bool = false) {
+        waitingForNext = false
         let pair = preference(for: hymn, localOnly: queue == nil ? localQueue : localOnly)
         let chosen = pair?.recording ?? hymn
         if let queue {
@@ -216,7 +220,8 @@ final class HymnPlayer: NSObject, ObservableObject {
                     if let transfer = try await downloader.begin(source) {
                         return PreparedRecording(source: source, transfer: transfer)
                     }
-                    _ = try await downloader.fetch(next, backing: backing, cache: database.audioCache, metadata: meta)
+                    _ = try await downloader.fetch(next, backing: backing, cache: database.audioCache,
+                                                   metadata: meta, afterStreamAttempt: source)
                 }
                 return PreparedRecording(source: source, transfer: nil)
             } catch { return nil }
@@ -225,12 +230,14 @@ final class HymnPlayer: NSObject, ObservableObject {
 
     func startRadio(_ songs: [Hymn], title: String, localOnly: Bool) {
         guard let first = songs.first else { return }
+        repeatOne = false
         select(first, play: true, queue: songs, localOnly: localOnly)
         radioTitle = title
         onRadioAdvance?()
     }
 
     func endRadio() {
+        waitingForNext = false
         radioTitle = nil
         previousRadioSongs.removeAll()
         failures = 0
@@ -243,6 +250,23 @@ final class HymnPlayer: NSObject, ObservableObject {
             .filter { ids.insert($0.id).inserted && canPlay($0, localOnly: localQueue) }
         orderedQueue += more
         queue += more
+    }
+
+    // A skip or end notification can beat the asynchronous refill. Consume the
+    // pending transition exactly once, with the user's current pause state.
+    func finishRadioRefill(requestedFor original: [Hymn]) {
+        guard waitingForNext, radioTitle != nil else { return }
+        if let next = queue.dropFirst().first(where: { canPlay($0, localOnly: localQueue) }) {
+            select(next, play: wantsPlayback)
+        } else if queue != original {
+            onRadioAdvance?()
+        } else if let song, canPlay(song, localOnly: localQueue) {
+            select(song, play: wantsPlayback)
+        } else {
+            stop()
+            endRadio()
+            failure = "当前电台暂时没有可播放的诗歌。"
+        }
     }
 
     var radioExclusions: [Hymn] { previousRadioSongs + queue }
@@ -279,18 +303,23 @@ final class HymnPlayer: NSObject, ObservableObject {
         }
         let prepared = play && preloadingID == hymn.id && preloadBacking == backing ? preloadTask : nil
         if prepared != nil { preloadTask = nil }
+        // Detach the old observers before switching items. Local skips can
+        // reuse the output pipeline instead of starting a new player each time.
+        let reusable = transfer == nil && audio?.status == .readyToPlay ? audio : nil
         stop(); song=hymn; elapsed=0; duration=0; self.backing=backing; failure=nil; downloadStatus=""
         if let url=database?.audioURL(hymn,backing:backing) {
-            install(url); database?.audioCache.touch(hymn,backing:backing)
+            install(url, reusing: reusable)
+            database?.audioCache.touch(hymn,backing:backing)
             downloadStatus="本地音频"; if play { toggle() }
         } else if play { ensureAudio(play:true, prepared: prepared) }
         // Browsing scores does not download every recording in the background.
     }
 
-    private func install(_ url:URL) {
+    private func install(_ url: URL, reusing existing: AVPlayer? = nil) {
         let item=AVPlayerItem(url:url)
         item.preferredForwardBufferDuration = url.isFileURL ? 8 : 2
-        let player=AVPlayer(playerItem:item)
+        let player = existing ?? AVPlayer(playerItem: item)
+        existing?.replaceCurrentItem(with: item)
         player.automaticallyWaitsToMinimizeStalling=true
         player.volume=Float(volume); audio=player
         observePlayback(player, item: item)
@@ -305,8 +334,18 @@ final class HymnPlayer: NSObject, ObservableObject {
         }
     }
 
+    var canRetryPlayback: Bool {
+        guard let song, !wantsPlayback, !downloading, !waitingForNext else { return false }
+        return available(song, backing: backing, localOnly: localQueue)
+    }
+
     func toggle() {
         guard song != nil else { return }
+        if waitingForNext {
+            wantsPlayback.toggle()
+            isBuffering = wantsPlayback
+            return
+        }
         if wantsPlayback {
             wantsPlayback=false; audio?.pause(); isPlaying=false; isBuffering=false
             return
@@ -326,7 +365,7 @@ final class HymnPlayer: NSObject, ObservableObject {
             do {
                 let ready = await withTaskCancellationHandler(operation: { await prepared?.value }, onCancel: { prepared?.cancel() })
                 try Task.checkCancellation()
-                let source: PublicAudioSource
+                var source: PublicAudioSource
                 if let ready { source = ready.source }
                 else { source = try await downloader.resolve(song, backing: mode, metadata: database.metadata(song)) }
                 try Task.checkCancellation()
@@ -338,7 +377,14 @@ final class HymnPlayer: NSObject, ObservableObject {
                 }
                 let stream: AudioTransfer?
                 if let staged = ready?.transfer, staged.snapshot()?.error == nil { stream = staged }
-                else { stream = try await downloader.begin(source) }
+                else {
+                    do { stream = try await downloader.begin(source) }
+                    catch let error as AudioDownloadError {
+                        source = try await downloader.refreshLink(source, song: song, backing: mode,
+                                                                  metadata: database.metadata(song), error: error)
+                        stream = try await downloader.begin(source)
+                    }
+                }
                 if let stream {
                     guard !Task.isCancelled,self.song?.id == song.id,self.backing == mode else { stream.cancel(); return }
                     self.transfer=stream
@@ -352,8 +398,9 @@ final class HymnPlayer: NSObject, ObservableObject {
                     if self.audio == nil { self.install(local); if self.wantsPlayback {self.audio?.play()} }
                     database.audioCache.protect(local)
                 } else {
+                    self.downloadStatus = "正在下载 · \(source.provider)"
                     let local = try await downloader.fetch(song, backing: mode, cache: database.audioCache,
-                                                           metadata: database.metadata(song))
+                                                           metadata: database.metadata(song), afterStreamAttempt: source)
                     guard !Task.isCancelled,self.song?.id == song.id,self.backing == mode else { return }
                     self.install(local); if self.wantsPlayback {self.audio?.play()}
                 }
@@ -435,6 +482,7 @@ final class HymnPlayer: NSObject, ObservableObject {
 
     func startStation(_ seed: Hymn, similar: [Hymn], localOnly: Bool) {
         endRadio()
+        repeatOne = false
         let songs = [seed] + similar
         if song?.id == seed.id && !backing && (audio != nil || downloading) {
             setQueue(songs, startingAt: seed, localOnly: localOnly)
@@ -442,6 +490,8 @@ final class HymnPlayer: NSObject, ObservableObject {
         } else {
             select(seed, play: true, queue: songs, localOnly: localOnly)
         }
+        radioTitle = "相似连播"
+        onRadioAdvance?()
     }
 
     func removeFromQueue(_ item: Hymn) {
@@ -474,7 +524,15 @@ final class HymnPlayer: NSObject, ObservableObject {
         let eligible = { (item: Hymn) in self.canPlay(item, localOnly: self.localQueue) }
         let target = direction > 0 ? others.first(where: eligible) : others.last(where: eligible)
         if let target { select(target, play: wantsPlayback) }
-        else if radioTitle != nil { stop(); endRadio(); failure = "当前电台暂时没有更多可播放的诗歌。" }
+        else if radioTitle != nil, let onRadioAdvance {
+            if waitingForNext { return }
+            waitingForNext = true
+            audio?.pause()
+            isBuffering = wantsPlayback
+            queue = [song]
+            orderedQueue = queue
+            onRadioAdvance()
+        }
         else if canPlay(song, localOnly: localQueue) { select(song, play: wantsPlayback) }
     }
     static func time(_ value:Double) -> String {
@@ -513,6 +571,7 @@ enum Destination: Hashable {
 
 private struct ListeningHistory: Codable {
     var playedIDs: [Int] = []
+    var recommendedIDs: [Int]?
     var hiddenIDs: Set<Int> = []
     var skipped: [Int]?
     var completed: [Int]?
@@ -529,6 +588,51 @@ private struct SavedLibrary: Codable {
     var scoreAppearance:ScoreAppearance?
     var scorePaper:ScoreRGB?
     var scoreInk:ScoreRGB?
+}
+
+// A scrollback page is immutable. A compact snapshot lets the view recover
+// the exact rows it showed without waiting for a catalog search to finish.
+private struct RecommendationPage {
+    static let size = 60
+    let firstID: Int?
+    private let compressed: NSData?
+    private let fallback: [SongRecommendation]
+
+    init(_ rows: [SongRecommendation]) {
+        firstID = rows.first?.id
+        let data = try? JSONEncoder().encode(rows)
+        compressed = try? (data as NSData?)?.compressed(using: .lz4)
+        fallback = compressed == nil ? rows : []
+    }
+
+    func expand() -> [SongRecommendation] {
+        guard let compressed, let data = try? compressed.decompressed(using: .lz4),
+              let rows = try? JSONDecoder().decode([SongRecommendation].self, from: data as Data)
+        else { return fallback }
+        return rows
+    }
+}
+
+// Share immutable pages with the feed until playback reaches them. Refreshing
+// the screen cannot reorder an existing station or trigger a database scan.
+private struct RecommendationQueue {
+    var pages: ArraySlice<RecommendationPage>
+    var offset: Int
+    var tail: ArraySlice<SongRecommendation>
+    var included: Set<Int>
+
+    mutating func nextBlock() -> [Hymn]? {
+        let rows: ArraySlice<SongRecommendation>
+        if let page = pages.popFirst() {
+            rows = page.expand().dropFirst(offset)
+            offset = 0
+        } else {
+            guard !tail.isEmpty else { return nil }
+            rows = tail.prefix(RecommendationPage.size)
+            tail = tail.dropFirst(rows.count)
+        }
+        return rows.compactMap { included.insert($0.id).inserted ? $0.song : nil }
+    }
 }
 
 /// Group once per result set. The preferred recording can still change while the list is open.
@@ -564,8 +668,14 @@ final class LibraryStore: ObservableObject {
     @Published var recent: [Hymn] = []
     @Published private(set) var history: [Hymn] = []
     @Published private(set) var recommendations: [SongRecommendation] = []
+    private var earlierRecommendations: [RecommendationPage] = []
+    private var recalledPages: [Int: [SongRecommendation]] = [:]
+    private var archivedCount: Int { earlierRecommendations.count * RecommendationPage.size }
+    var recommendationCount: Int { archivedCount + recommendations.count }
+    var firstRecommendationID: Int? { earlierRecommendations.first?.firstID ?? recommendations.first?.id }
     @Published private(set) var hiddenIDs = Set<Int>()
     @Published private(set) var preparingMix = false
+    @Published private(set) var extendingMix = false
     @Published var localMixOnly = false {
         didSet {
             guard readyToPersist else { return }
@@ -638,9 +748,13 @@ final class LibraryStore: ObservableObject {
     let downloader:AudioDownloads
     private var saved = SavedLibrary()
     private var playedIDs: [Int] = []
+    private var recommendedIDs: [Int] = []
+    private var quickOpeners = Set<Int>()
     private var skipped: [Int] = []
     private var completed: [Int] = []
     private var radioScene: ListeningScene?
+    private var radioSeed: Hymn?
+    private var recommendationQueue: RecommendationQueue?
     private var radioWork: Task<Void, Never>?
     private var recommender: SongRecommender?
     private var connectionWork: Task<Void, Never>?
@@ -656,13 +770,20 @@ final class LibraryStore: ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
     private let stateURL: URL
     private var readyToPersist=false
+    private static let stateIO = DispatchQueue(label: "HymnalMusic.state", qos: .utility)
+    private var pendingSave: DispatchWorkItem?
 
     init(stateDirectory:URL? = nil,libraryRoot:URL? = nil,downloader injectedDownloader:AudioDownloads? = nil) {
         self.downloader=injectedDownloader ?? AudioDownloads()
         let directory = stateDirectory ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/HymnalMusic")
         alignment = LyricAlignment(cacheRoot:directory)
         stateURL = directory.appendingPathComponent("library.json")
-        if let data = try? Data(contentsOf: stateURL), let state = try? JSONDecoder().decode(SavedLibrary.self, from: data) { saved = state; favorites = state.favorites }
+        // A store reopened immediately after a change must see the last queued snapshot.
+        if let data = Self.stateIO.sync(execute: { try? Data(contentsOf: stateURL) }),
+           let state = try? JSONDecoder().decode(SavedLibrary.self, from: data) {
+            saved = state
+            favorites = state.favorites
+        }
         localMixOnly = saved.localMixOnly ?? false
         selectedBookNames = saved.selectedBooks ?? ["赞美之泉","灵栖清泉","小羊诗歌"]
         scoreAppearance=saved.scoreAppearance ?? .original
@@ -682,7 +803,7 @@ final class LibraryStore: ObservableObject {
         player.onDownloaded = { [weak self] in
             guard let self else { return }
             self.refreshAlignment()
-            self.refreshDownloads()
+            self.refreshDownloads(audioChanged: self.mixIsLocal)
         }
         player.onListened = { [weak self] song in self?.recordListen(song) }
         player.$unavailableRecordings.dropFirst().sink { [weak self] _ in
@@ -746,6 +867,7 @@ final class LibraryStore: ObservableObject {
     var colorScheme: ColorScheme? { theme == "浅色" ? .light : theme == "深色" ? .dark : nil }
 
     func connect(root: URL? = nil) {
+        database?.audioCache.flushAccessTimes()
         downloadsWork?.cancel()
         pendingAudioChange = false
         searchWork?.cancel()
@@ -754,6 +876,7 @@ final class LibraryStore: ObservableObject {
         connectionWork?.cancel()
         mixWork?.cancel()
         preparingMix = false
+        extendingMix = false
         stationWork?.cancel()
         attemptedScores=[];scoreErrors=[:];unavailableScores=[]
         let location = root ?? saved.rootPath.map { URL(fileURLWithPath:$0) } ?? HymnDatabase.defaultRoot
@@ -780,6 +903,8 @@ final class LibraryStore: ObservableObject {
                 books = data.0; recent = data.1; downloads = data.2
                 let profile = saved.listeningByLibrary?[database.root.standardizedFileURL.path] ?? ListeningHistory()
                 playedIDs = profile.playedIDs
+                var seenRecommendations = Set<Int>()
+                recommendedIDs = (profile.recommendedIDs ?? []).filter { seenRecommendations.insert($0).inserted }
                 hiddenIDs = profile.hiddenIDs
                 skipped = profile.skipped ?? []
                 completed = profile.completed ?? []
@@ -794,7 +919,7 @@ final class LibraryStore: ObservableObject {
                 var seen = Set<Int>()
                 history = playedIDs.filter { seen.insert($0).inserted }.compactMap { byID[$0] }
                 recommender = SongRecommender(database: database, books: featuredBooks)
-                recommendations = []
+                replaceRecommendations([])
                 refreshRecommendations()
                 if !retainedIDs.isEmpty {
                     let retained = data.3
@@ -875,16 +1000,28 @@ final class LibraryStore: ObservableObject {
     private var preferences: ListeningPreferences {
         ListeningPreferences(favorites: favorites, plays: playedIDs, hidden: hiddenIDs,
                              localOnly: mixIsLocal, unavailable: player.unavailableRecordings,
-                             skipped: skipped, completed: completed)
+                             skipped: skipped, completed: completed, recommended: recommendedIDs)
     }
 
     private func persistListening() {
         guard let database else { return }
         if saved.listeningByLibrary == nil { saved.listeningByLibrary = [:] }
         saved.listeningByLibrary?[database.root.standardizedFileURL.path] = ListeningHistory(
-            playedIDs: playedIDs, hiddenIDs: hiddenIDs, skipped: skipped, completed: completed, pairs: pairs
+            playedIDs: playedIDs, recommendedIDs: recommendedIDs, hiddenIDs: hiddenIDs,
+            skipped: skipped, completed: completed, pairs: pairs
         )
         persist()
+    }
+
+    // Only accepted batches enter the rotation. Suggestions never count as listens.
+    private func rememberRecommendations(_ songs: [Hymn]) {
+        guard !songs.isEmpty else { return }
+        var seen = Set<Int>()
+        // One entry per catalog ID, newest last in a page. Once all eligible
+        // songs have appeared, the oldest rotates back into the next page.
+        let newest = songs.reversed().map(\.id).filter { seen.insert($0).inserted }
+        recommendedIDs = newest + recommendedIDs.filter { !seen.contains($0) }
+        persistListening()
     }
 
     private func recordListen(_ song: Hymn) {
@@ -896,24 +1033,79 @@ final class LibraryStore: ObservableObject {
         history.removeAll { !retained.contains($0.id) }
         persistListening()
         if route == .history { reload() }
-        refreshRecommendations()
+        guard route != .recommendations else { return }
+        if let title = player.radioTitle {
+            // Advance the compact preview with playback. Generating a separate
+            // page on every listen would consume songs the user never saw.
+            let upcoming = player.queue.dropFirst().filter { !hiddenIDs.contains($0.id) }.prefix(12)
+            if !upcoming.isEmpty && !preparingMix && !extendingMix {
+                replaceRecommendations(upcoming.map { SongRecommendation(song: $0, reason: title) })
+                quickOpeners.removeAll()
+            }
+        } else {
+            refreshRecommendations()
+        }
     }
 
-    func refreshRecommendations(replace: Bool = false) {
+    private func replaceRecommendations(_ rows: [SongRecommendation]) {
+        earlierRecommendations.removeAll()
+        recalledPages.removeAll()
+        recommendations = rows
+    }
+
+    private func appendRecommendations(_ rows: [SongRecommendation]) {
+        let block = RecommendationPage.size
+        if recommendations.count + rows.count > 4 * block {
+            earlierRecommendations.append(RecommendationPage(Array(recommendations.prefix(block))))
+            recommendations = Array(recommendations.dropFirst(block)) + rows
+        } else {
+            recommendations.append(contentsOf: rows)
+        }
+    }
+
+    func recommendation(at position: Int) -> SongRecommendation? {
+        guard position >= 0, position < recommendationCount else { return nil }
+        if position >= archivedCount {
+            return recommendations[position - archivedCount]
+        }
+        let (page, offset) = position.quotientAndRemainder(dividingBy: RecommendationPage.size)
+        if recalledPages[page] == nil {
+            // Keep both sides of a page boundary warm while scrolling.
+            recalledPages = recalledPages.filter { abs($0.key - page) == 1 }
+            recalledPages[page] = earlierRecommendations[page].expand()
+        }
+        guard let rows = recalledPages[page], rows.indices.contains(offset) else { return nil }
+        return rows[offset]
+    }
+
+    func extendRecommendations(after count: Int) {
+        guard !preparingMix, !extendingMix, count > 0, recommendationCount == count else { return }
+        refreshRecommendations(append: true)
+    }
+
+    func refreshRecommendations(replace: Bool = false, append: Bool = false) {
         guard let recommender else { return }
         mixWork?.cancel()
         let preferences = preferences
         let downloads = downloads
-        let previous = replace ? Set(recommendations.map(\.id)) : []
-        if preferences.localOnly {
-            recommendations.removeAll { database?.audioURL($0.song) == nil }
+        let previous = replace ? Set(recommendations.suffix(12).map(\.id)) : []
+        if preferences.localOnly && !append {
+            replaceRecommendations(recommendations.filter { database?.audioURL($0.song) != nil })
         }
-        preparingMix = true
+        preparingMix = !append
+        extendingMix = append
         mixWork = Task { [weak self] in
-            let songs = await recommender.mix(preferences: preferences, downloads: downloads, replacing: previous)
+            let songs = await recommender.page(preferences: preferences, downloads: downloads, replacing: previous)
             guard !Task.isCancelled, let self else { return }
-            self.recommendations = songs
+            if append {
+                self.appendRecommendations(songs)
+            } else {
+                self.replaceRecommendations(songs)
+                self.quickOpeners.removeAll()
+            }
+            self.rememberRecommendations(songs.map(\.song))
             self.preparingMix = false
+            self.extendingMix = false
         }
     }
 
@@ -937,7 +1129,7 @@ final class LibraryStore: ObservableObject {
         let preferences = preferences
         let downloads = downloads
         stationWork = Task { [weak self] in
-            let mix = await recommender.mix(preferences: preferences, downloads: downloads, seed: seed)
+            let mix = await recommender.page(preferences: preferences, downloads: downloads, seed: seed)
             guard !Task.isCancelled, let self, self.mixIsLocal == preferences.localOnly else { return }
             self.stationWork = nil
             let similar = mix.map(\.song).filter { self.player.canPlay($0, localOnly: self.mixIsLocal) }
@@ -945,10 +1137,12 @@ final class LibraryStore: ObservableObject {
                 self.message = self.mixIsLocal ? "本地没有相似的录音，可以换一首歌试试。" : "暂时没有可连播的相似歌曲。"
                 return
             }
+            self.radioSeed = seed
+            self.rememberRecommendations(similar)
             if self.player.canPlay(seed, localOnly: self.mixIsLocal) {
                 self.player.startStation(seed, similar: similar, localOnly: self.mixIsLocal)
             } else {
-                self.playSongs(similar, localOnly: self.mixIsLocal)
+                self.player.startRadio(similar, title: "相似连播", localOnly: self.mixIsLocal)
             }
             self.showQueue = true
             self.inspector = false
@@ -959,11 +1153,13 @@ final class LibraryStore: ObservableObject {
         radioWork?.cancel()
         radioWork = nil
         radioScene = nil
+        radioSeed = nil
+        recommendationQueue = nil
         startingRadio = false
         player.endRadio()
     }
 
-    func playRadio(_ scene: ListeningScene? = nil) {
+    func playRadio(_ scene: ListeningScene? = nil, quick: Bool = false) {
         guard let recommender else { return }
         endRadio()
         stationWork?.cancel()
@@ -971,7 +1167,7 @@ final class LibraryStore: ObservableObject {
         let prefs = preferences
         let old = Array(player.queue.prefix(12))
         radioWork = Task { [weak self, downloads] in
-            let result = await recommender.mix(preferences: prefs, downloads: downloads,
+            let result = await recommender.page(preferences: prefs, downloads: downloads,
                                                replacing: Set(old.map(\.id)), scene: scene)
             guard !Task.isCancelled, let self else { return }
             self.startingRadio = false
@@ -982,39 +1178,55 @@ final class LibraryStore: ObservableObject {
                 return
             }
             self.radioScene = scene
-            self.player.repeatOne = false
+            self.rememberRecommendations(result.map(\.song))
             self.player.shuffled = false
-            self.player.startRadio(result.map(\.song), title: scene?.name ?? "私人电台", localOnly: prefs.localOnly)
-            self.showQueue = true
+            self.player.startRadio(result.map(\.song), title: quick ? "随便听听" : scene?.name ?? "私人电台", localOnly: prefs.localOnly)
+            if !quick { self.showQueue = true }
             self.inspector = false
         }
     }
 
     private func refillRadio() {
         guard let recommender, player.radioTitle != nil, player.queue.count <= 4, radioWork == nil else { return }
+        let queued = player.queue
+        while let songs = recommendationQueue?.nextBlock() {
+            player.appendRadio(songs.filter { !hiddenIDs.contains($0.id) })
+            if player.queue.count > queued.count {
+                player.finishRadioRefill(requestedFor: queued)
+                return
+            }
+        }
+        recommendationQueue = nil
         let avoid = player.radioExclusions
         var prefs = preferences
         prefs.localOnly = player.localQueue || mixIsLocal
-        radioWork = Task { [weak self, downloads, radioScene] in
-            var result = await recommender.mix(preferences: prefs, downloads: downloads, scene: radioScene, avoiding: avoid)
-            if result.isEmpty, !Task.isCancelled {
-                result = await recommender.mix(preferences: prefs, downloads: downloads, scene: radioScene,
-                                                avoiding: Array(avoid.suffix(1)))
-            }
+        radioWork = Task { [weak self, downloads, radioScene, radioSeed] in
+            let result = await recommender.page(preferences: prefs, downloads: downloads, seed: radioSeed,
+                                                scene: radioScene, avoiding: queued, recentQueue: avoid)
             guard !Task.isCancelled, let self else { return }
             self.radioWork = nil
             guard self.player.radioTitle != nil, !self.mixIsLocal || prefs.localOnly else { return }
-            self.player.appendRadio(result.map(\.song).filter { !self.hiddenIDs.contains($0.id) && !self.skipped.contains($0.id) })
+            let before = self.player.queue.count
+            let newSkips = Set(self.skipped).subtracting(prefs.skipped)
+            self.player.appendRadio(result.map(\.song).filter { !self.hiddenIDs.contains($0.id) && !newSkips.contains($0.id) })
+            self.rememberRecommendations(Array(self.player.queue.dropFirst(before)))
+            self.player.finishRadioRefill(requestedFor: queued)
         }
     }
 
     func playQuickMix() {
         guard canQuickPlay, let database else { return }
-        let songs = recommendations.map(\.song).filter { player.canPlay($0, localOnly: mixIsLocal) }
+        let songs = (0..<min(12, recommendationCount)).compactMap { recommendation(at: $0)?.song }
+            .filter { player.canPlay($0, localOnly: mixIsLocal) }
         let started = player.isPlaying || player.elapsed > 0 || player.downloading
-        let current = started ? player.song.map { AudioDownloads.normalized($0.name) } : nil
-        let alternatives = songs.filter { AudioDownloads.normalized($0.name) != current }
-        let choices = alternatives.isEmpty ? songs : alternatives
+        let current = started ? player.song.map { AudioDownloads.normalized($0.versionTitle.base) } : nil
+        let alternatives = songs.filter { AudioDownloads.normalized($0.versionTitle.base) != current }
+        let candidates = alternatives.isEmpty ? songs : alternatives
+        if candidates.allSatisfy({ quickOpeners.contains($0.id) }) {
+            playRadio(quick: true)
+            return
+        }
+        let choices = candidates.filter { !quickOpeners.contains($0.id) }
         let local = choices.filter { database.audioURL($0) != nil }
         let starters = local.isEmpty ? choices : local
         let recent = Set(playedIDs.prefix(12))
@@ -1025,9 +1237,39 @@ final class LibraryStore: ObservableObject {
             message = "这批录音暂时无法播放，正在重新选歌。"
             return
         }
-        // Randomize the opener only, keeping the rest in personalized order.
-        let queue = [first] + songs.filter { $0.id != first.id }
-        select(first, play: true, queue: queue, localOnly: mixIsLocal)
+        // Repeated taps should not put an earlier opener straight back at the front.
+        let remaining = songs.filter { $0.id != first.id }
+        let queue = [first] + remaining.filter { !quickOpeners.contains($0.id) } + remaining.filter { quickOpeners.contains($0.id) }
+        quickOpeners.insert(first.id)
+        stationWork?.cancel()
+        endRadio()
+        player.startRadio(queue, title: "随便听听", localOnly: mixIsLocal)
+    }
+
+    func playRecommendations(at index: Int = 0) {
+        guard let selected = recommendation(at: index) else { return }
+        // Radio refills as playback advances. Starting at the top of a long
+        // feed should not expand thousands of old rows into the player queue.
+        let end = min(recommendationCount, index + RecommendationPage.size)
+        let playable = (index..<end).compactMap { recommendation(at: $0)?.song }
+            .filter { player.canPlay($0, localOnly: mixIsLocal) }
+        guard let first = playable.first, first.id == selected.id else {
+            refreshRecommendations()
+            message = "这批录音暂时无法播放，正在重新选歌。"
+            return
+        }
+        stationWork?.cancel()
+        endRadio()
+        if end < recommendationCount {
+            let (page, offset) = end.quotientAndRemainder(dividingBy: RecommendationPage.size)
+            recommendationQueue = RecommendationQueue(
+                pages: end < archivedCount ? earlierRecommendations.dropFirst(page) : [],
+                offset: offset,
+                tail: recommendations.dropFirst(max(0, end - archivedCount)),
+                included: Set(playable.map(\.id))
+            )
+        }
+        player.startRadio(playable, title: "为你推荐", localOnly: mixIsLocal)
     }
 
     func playSongs(_ collection: [Hymn], localOnly: Bool = false) {
@@ -1111,7 +1353,12 @@ final class LibraryStore: ObservableObject {
         selectionWork?.cancel()
         guard let database else { return }
         selectionWork = Task {
-            let (result,versions) = await Task.detached { (database.lyrics(song),database.sameTitle(song, includeKeyVariants: true)) }.value
+            guard !Task.isCancelled else { return }
+            let lookup = Task.detached(priority: .userInitiated) {
+                (database.lyrics(song), database.sameTitle(song, includeKeyVariants: true))
+            }
+            let (result, versions) = await withTaskCancellationHandler(operation: { await lookup.value },
+                                                                        onCancel: { lookup.cancel() })
             guard !Task.isCancelled, selected?.id == song.id else { return }
             lyrics = result
             sameTitleVersions=versions
@@ -1255,7 +1502,11 @@ final class LibraryStore: ObservableObject {
 
     func toggleFavorite(_ song: Hymn) {
         skipped.removeAll { $0 == song.id }
-        if favorites.contains(song.id) { favorites.remove(song.id) } else { favorites.insert(song.id) }
+        if favorites.contains(song.id) { favorites.remove(song.id) }
+        else {
+            favorites.insert(song.id)
+            recommendedIDs.removeAll { $0 == song.id }
+        }
         saved.favorites = favorites
         persistListening()
         refreshRecommendations()
@@ -1263,12 +1514,30 @@ final class LibraryStore: ObservableObject {
     }
 
     func persist() {
-        guard readyToPersist else {return}
-        do {
-            saved.scoreAppearance=scoreAppearance;saved.scorePaper=scorePaper;saved.scoreInk=scoreInk
-            try FileManager.default.createDirectory(at:stateURL.deletingLastPathComponent(),withIntermediateDirectories:true)
-            try JSONEncoder().encode(saved).write(to:stateURL,options:.atomic)
-        } catch { message = "未能保存收藏与浏览记录：\(error.localizedDescription)" }
+        guard readyToPersist else { return }
+        saved.scoreAppearance = scoreAppearance
+        saved.scorePaper = scorePaper
+        saved.scoreInk = scoreInk
+        // Feedback and selection can change together on a skip. Coalesce pending
+        // snapshots, and finish any write already in flight before its successor.
+        pendingSave?.cancel()
+        let write = DispatchWorkItem { [weak self, saved, stateURL] in
+            do {
+                try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(saved).write(to: stateURL, options: .atomic)
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.message = "未能保存收藏与浏览记录：\(error.localizedDescription)"
+                }
+            }
+        }
+        pendingSave = write
+        Self.stateIO.async(execute: write)
+    }
+
+    func flushPendingSave() {
+        database?.audioCache.flushAccessTimes()
+        Self.stateIO.sync {}
     }
 
     func chooseFolder() {

@@ -77,15 +77,17 @@ private actor CoverImages {
         cache.totalCostLimit = 8 * 1024 * 1024
     }
 
-    func image(for cover: HymnCover) -> CGImage? {
-        let key = "\(cover.sha256):\(cover.url.path)" as NSString
+    func image(for cover: HymnCover, compact: Bool) -> CGImage? {
+        // The largest compact tile is 52 points, including the playback bar.
+        let pixels = compact ? 128 : 400
+        let key = "\(cover.sha256):\(cover.url.path):\(pixels)" as NSString
         if let image = cache.object(forKey: key) { return image }
-        guard let data = cover.verifiedData(),
+        guard !Task.isCancelled, let data = cover.verifiedData(),
               let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 400,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
@@ -115,9 +117,11 @@ private struct SongArtwork: View {
         .aspectRatio(1, contentMode: .fit)
         .accessibilityHidden(true)
         .task(id: cover) {
-            guard let cover, let image = await CoverImages.shared.image(for: cover), !Task.isCancelled else { return }
+            guard let cover else { loaded = nil; return }
+            guard let image = await CoverImages.shared.image(for: cover, compact: compact), !Task.isCancelled else { return }
             loaded = (cover, image)
         }
+        .onDisappear { loaded = nil }
     }
 }
 
@@ -177,6 +181,13 @@ struct RootView: View {
             VersionBrowser(song: song, player: player)
         }
         .alert("播放提示",isPresented:Binding(get:{player.failure != nil},set:{if !$0 {player.failure = nil}})) {
+            if player.canRetryPlayback {
+                Button("重试") {
+                    guard player.canRetryPlayback else { return }
+                    player.failure = nil
+                    player.toggle()
+                }
+            }
             Button("知道了",role:.cancel) { player.failure = nil }
         } message: { Text(player.failure ?? "") }
         .alert("提示",isPresented:Binding(get:{store.message != nil},set:{if !$0 {store.message = nil}})) {
@@ -367,8 +378,7 @@ private struct RecommendationSection: View {
     let compact: Bool
 
     var body: some View {
-        let mix = store.recommendations
-        let queue = mix.map(\.song)
+        let count = store.recommendationCount
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Text("为你推荐").font(.system(size: compact ? 21 : 32, weight: .bold))
@@ -387,7 +397,7 @@ private struct RecommendationSection: View {
                     VStack(alignment: .leading, spacing: 10) { playbackActions; localFilter }
                 }
             }
-            if mix.isEmpty {
+            if count == 0 {
                 if !store.preparingMix {
                     Text(store.mixIsLocal ? "暂时没有可推荐的本地录音。" : "暂时没有可推荐的录音，试试其他常用歌本。")
                         .font(.callout).foregroundStyle(.secondary)
@@ -395,10 +405,17 @@ private struct RecommendationSection: View {
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 320 : 330), spacing: 24)],
                           alignment: .leading, spacing: 8) {
-                    ForEach(mix.prefix(compact ? 6 : mix.count)) { pick in
-                        RecommendationRow(pick: pick, queue: queue, compact: compact)
+                    ForEach(0..<(compact ? min(6, count) : count), id: \.self) { index in
+                        RecommendationRow(index: index, compact: compact)
+                            .onAppear {
+                                // Load ahead while the last few cards are still visible.
+                                if !compact && index >= count - min(5, max(1, count / 2)) {
+                                    store.extendRecommendations(after: count)
+                                }
+                            }
                     }
-                }
+                }.id(store.firstRecommendationID)
+                if !compact && store.extendingMix { ProgressView().controlSize(.small) }
             }
             if !compact && !store.hiddenIDs.isEmpty {
                 Button("恢复已隐藏的 \(store.hiddenIDs.count) 首诗歌") { store.restoreRecommendations() }
@@ -423,9 +440,9 @@ private struct RecommendationSection: View {
     private var playbackActions: some View {
         HStack(spacing: 10) {
             Button {
-                store.playSongs(store.recommendations.map(\.song), localOnly: store.mixIsLocal)
+                store.playRecommendations()
             } label: {
-                Label("播放全部", systemImage: "play.fill")
+                Label("无限连播", systemImage: "infinity")
             }.buttonStyle(.bordered).disabled(store.recommendations.isEmpty)
             refreshButton.buttonStyle(.bordered)
         }.fixedSize()
@@ -441,17 +458,22 @@ private struct RecommendationSection: View {
 
 private struct RecommendationRow: View {
     @EnvironmentObject private var store: LibraryStore
-    let pick: SongRecommendation
-    let queue: [Hymn]
+    let index: Int
     let compact: Bool
     @State private var hovering = false
 
     var body: some View {
+        if let pick = store.recommendation(at: index) {
+            row(pick)
+        }
+    }
+
+    private func row(_ pick: SongRecommendation) -> some View {
         let song = pick.song
         let liked = store.favorites.contains(song.id)
-        HStack(spacing: 4) {
+        return HStack(spacing: 4) {
             Button {
-                store.select(song, play: true, queue: queue, localOnly: store.mixIsLocal)
+                store.playRecommendations(at: index)
             } label: {
                 HStack(spacing: 12) {
                     SongArtwork(song: song).frame(width: 52, height: 52)

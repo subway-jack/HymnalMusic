@@ -21,6 +21,7 @@ final class AudioCache: @unchecked Sendable {
     let root: URL
     private let lock = NSLock()
     private var tracks: [String:DownloadedTrack] = [:]
+    private var accessTimesChanged = false
     var limitBytes: Int = 1_000_000_000
     private var protectedFiles = Set<String>()
     init(root: URL) {
@@ -63,6 +64,7 @@ final class AudioCache: @unchecked Sendable {
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         try JSONEncoder().encode(updated).write(to:root.appendingPathComponent("tracks.json"),options:.atomic)
         tracks = updated
+        accessTimesChanged = false
     }
     var usedBytes: Int {
         fileURLs.reduce(0) { $0 + ((try? $1.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0) }
@@ -71,9 +73,24 @@ final class AudioCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         protectedFiles = url.map { Set([$0.lastPathComponent]) } ?? []
     }
-    func touch(_ song:Hymn,backing:Bool) {
-        guard var item = track(song,backing:backing) else { return }
-        item.lastAccess = Date(); try? save(item)
+    func touch(_ song: Hymn, backing: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        let id = key(song.id, backing)
+        guard tracks[id] != nil else { return }
+        // Eviction sees the new timestamp immediately. Batch disk writes
+        // during rapid skips and always serialize the latest pin/file state.
+        tracks[id]?.lastAccess = Date()
+        guard !accessTimesChanged else { return }
+        accessTimesChanged = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.flushAccessTimes()
+        }
+    }
+    func flushAccessTimes() {
+        lock.lock(); defer { lock.unlock() }
+        guard accessTimesChanged else { return }
+        accessTimesChanged = false
+        try? JSONEncoder().encode(tracks).write(to: root.appendingPathComponent("tracks.json"), options: .atomic)
     }
     func pin(_ song:Hymn,backing:Bool,keep:Bool) throws {
         guard var item = track(song,backing:backing) else { return }
@@ -147,6 +164,7 @@ final class AudioCache: @unchecked Sendable {
             let updated = tracks.filter { !moved.contains($0.value.filename) }
             try JSONEncoder().encode(updated).write(to: root.appendingPathComponent("tracks.json"), options: .atomic)
             tracks = updated
+            accessTimesChanged = false
         } catch {
             for name in moved {
                 try manager.moveItem(at: staging.appendingPathComponent(name), to: root.appendingPathComponent(name))
@@ -160,11 +178,25 @@ final class AudioCache: @unchecked Sendable {
 }
 
 enum AudioDownloadError: LocalizedError {
-    case unavailable, connection, invalid, missingEncoder, storageFull
+    case unavailable, connection, offline, timedOut, certificate, invalid, missingEncoder, storageFull
+    static func network(_ error: Error) -> AudioDownloadError {
+        if let error = error as? AudioDownloadError { return error }
+        guard let error = error as? URLError else { return .connection }
+        switch error.code {
+        case .notConnectedToInternet: return .offline
+        case .timedOut: return .timedOut
+        case .serverCertificateHasBadDate, .serverCertificateNotYetValid,
+             .serverCertificateUntrusted, .serverCertificateHasUnknownRoot: return .certificate
+        default: return .connection
+        }
+    }
     var errorDescription:String? {
         switch self {
         case .unavailable: return "这首诗歌暂未提供所选版本的音源，可以切换原唱／伴奏或导入音频。"
         case .connection: return "音源服务暂时连接失败，请稍后点播放重试。"
+        case .offline: return "当前没有网络连接。连接网络后可重试，已缓存的歌曲可以离线播放。"
+        case .timedOut: return "连接音源服务超时，请稍后重试。"
+        case .certificate: return "音源服务的证书验证失败。请检查系统日期和时间，或稍后重试。"
         case .invalid: return "下载内容未通过音频校验，未保存到曲库，请重试。"
         case .missingEncoder: return "本机缺少音频转换工具。"
         case .storageFull: return "音频缓存空间不足。请提高缓存上限，或取消部分离线保留。"
@@ -188,6 +220,17 @@ enum AudioStorage {
     static let ffmpeg = "/opt/homebrew/bin/ffmpeg"
     static let ffprobe = "/opt/homebrew/bin/ffprobe"
     static let canTranscode = [ffmpeg, ffprobe].allSatisfy { FileManager.default.isExecutableFile(atPath: $0) }
+    static func fileExtension(_ prefix: Data) -> String? {
+        if prefix.starts(with: "ID3".utf8) || (prefix.count >= 2 && prefix[0] == 255 && prefix[1] & 224 == 224) {
+            return "mp3"
+        }
+        guard prefix.count >= 12, prefix[4..<8].elementsEqual("ftyp".utf8) else { return nil }
+        let size = prefix.prefix(4).reduce(0) { $0 * 256 + Int($1) }
+        let brand = String(decoding: prefix[8..<12], as: UTF8.self)
+        guard (16...4096).contains(size), ["M4A ", "mp42", "mp41", "isom"].contains(brand) else { return nil }
+        return "m4a"
+    }
+
     private static func run(_ executable:String,_ args:[String]) throws -> Data {
         let process = Process(); process.executableURL = URL(fileURLWithPath:executable); process.arguments = args
         let output = Pipe(); process.standardOutput = output; process.standardError = FileHandle.nullDevice
@@ -225,7 +268,7 @@ enum AudioStorage {
 
     static func prepareStream(_ transfer: AudioTransfer?, directory: URL, quality: CacheQuality) async -> URL? {
         guard canTranscode, let transfer, let state = transfer.snapshot(), state.total > 0,
-              state.error == nil, !state.complete else { return nil }
+              state.error == nil, !state.complete, state.url.pathExtension == "mp3" else { return nil }
         // A failed or interrupted local read falls back to validating the completed file.
         guard let result = try? prepare(state.url, directory: directory, quality: quality, streamBytes: state.total) else {
             return nil
@@ -367,29 +410,36 @@ final class AudioDownloads: ObservableObject {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15; config.timeoutIntervalForResource = 180
         self.session = session ?? URLSession(configuration:config)
-        self.bridgeScript = session == nil ? bridgeScript ?? Bundle.main.url(forResource:"hymnal_network",withExtension:"py") : nil
+        self.bridgeScript = bridgeScript ?? (session == nil ? Bundle.main.url(forResource:"hymnal_network",withExtension:"py") : nil)
         if session == nil || root != nil,
            let data = try? Data(contentsOf: networkRoot.appendingPathComponent("resolved.json")),
            let saved = try? JSONDecoder().decode([String: ResolvedSource].self, from: data) {
             resolved = saved
         }
     }
-    private func resource(_ url:URL,maximum:Int) async throws -> (URL,URLResponse) {
+    private func resource(_ url: URL, maximum: Int, nativeOnly: Bool = false) async throws -> (URL, URLResponse) {
+        try Task.checkCancellation()
+        guard Self.allowedSource(url) else { throw AudioDownloadError.invalid }
         let python=networkRoot.appendingPathComponent("engines/network/bin/python")
-        guard let script=bridgeScript,FileManager.default.isExecutableFile(atPath:python.path) else {
-            let request=Self.publicRequest(url)
-            let (file,response)=try await session.download(for:request)
-            if url.host == "22.400400.icu" {
-                guard response.url == request.url,let http=response as? HTTPURLResponse,
-                      let canonical=HTTPURLResponse(url:url,statusCode:http.statusCode,httpVersion:nil,
-                                                   headerFields:["Content-Type":http.value(forHTTPHeaderField:"Content-Type") ?? ""]) else {
-                    try? FileManager.default.removeItem(at:file)
-                    throw AudioDownloadError.invalid
-                }
-                return (file,canonical)
+        if !nativeOnly, let script = bridgeScript, FileManager.default.isExecutableFile(atPath: python.path) {
+            do {
+                return try await bridgeResource(url, maximum: maximum, python: python, script: script)
+            } catch AudioDownloadError.connection where url.host == "22.400400.icu" {
+                try Task.checkCancellation()
             }
-            return (file,response)
         }
+        if url.host == "w247.net" { return try await session.download(from: url) }
+        do {
+            return try await downloadOriginal(url, backup: false, maximum: maximum)
+        } catch is CancellationError { throw CancellationError() }
+        catch let error as URLError where error.code == .cancelled { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            return try await downloadOriginal(url, backup: true, maximum: maximum)
+        }
+    }
+
+    private func bridgeResource(_ url: URL, maximum: Int, python: URL, script: URL) async throws -> (URL, URLResponse) {
         let temporary=FileManager.default.temporaryDirectory.appendingPathComponent("HymnalMusic-network-"+UUID().uuidString)
         let metadata=temporary.appendingPathExtension("json")
         let log=temporary.appendingPathExtension("log")
@@ -421,13 +471,54 @@ final class AudioDownloads: ObservableObject {
             throw error
         }
     }
+    // The old URL is the cache identity. Only the host used on the wire rotates.
+    private func downloadOriginal(_ url: URL, backup: Bool, maximum: Int) async throws -> (URL, URLResponse) {
+        let request = Self.publicRequest(url, backup: backup)
+        let (file, response) = try await session.download(for: request)
+        do {
+            try Task.checkCancellation()
+            guard response.url == request.url, let http = response as? HTTPURLResponse,
+                  let canonical = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: nil,
+                                                  headerFields: nil) else { throw AudioDownloadError.invalid }
+            if http.statusCode != 200 {
+                guard backup, [404, 410].contains(http.statusCode) else { throw AudioDownloadError.connection }
+            } else {
+                let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size < maximum,
+                      response.expectedContentLength < 0 || size == response.expectedContentLength else {
+                    throw AudioDownloadError.invalid
+                }
+                let reader = try FileHandle(forReadingFrom: file)
+                defer { try? reader.close() }
+                let prefix = try reader.read(upToCount: 12) ?? Data()
+                if url.lastPathComponent == "music" {
+                    guard size > 1024, AudioStorage.fileExtension(prefix) != nil else {
+                        throw AudioDownloadError.invalid
+                    }
+                } else if Self.imageExtension(prefix) == nil {
+                    throw AudioDownloadError.invalid
+                }
+            }
+            return (file, canonical)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    nonisolated private static func imageExtension(_ prefix: Data) -> String? {
+        if prefix.starts(with: [0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]) { return "png" }
+        if prefix.starts(with: [0xff,0xd8,0xff]) { return "jpg" }
+        if prefix.starts(with: Data("GIF8".utf8)) { return "gif" }
+        return nil
+    }
+
     static func supportsScore(_ song:Hymn) -> Bool { song.id > 0 && song.id < Int(Int32.max) && song.bookID > 0 }
     nonisolated static func supports(_ song:Hymn,backing:Bool=false) -> Bool {
         if song.book == "小羊诗歌" { return true }
         return (backing ? song.backingID : song.vocalID) > 0
     }
     static func originalSource(_ song:Hymn,backing:Bool) -> PublicAudioSource? {
-        guard song.book != "小羊诗歌" else { return nil }
         let recording=backing ? song.backingID : song.vocalID
         guard recording > 0,recording < Int(Int32.max),let audio=URL(string:"https://22.400400.icu:9003/api/download/music?id=\(recording)") else { return nil }
         return PublicAudioSource(page:URL(string:"https://12180.net/")!,audio:audio)
@@ -440,14 +531,16 @@ final class AudioDownloads: ObservableObject {
               items[0].name == "id",let value=items[0].value,let id=Int(value),id > 0,id < Int(Int32.max),String(id) == value else { return false }
         return true
     }
-    static func publicRequest(_ url:URL,now:Date=Date()) -> URLRequest {
-        var request=URLRequest(url:url)
+    static func publicRequest(_ url:URL,now:Date=Date(),backup:Bool=false) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         guard allowedSource(url),url.host == "22.400400.icu" else { return request }
         func md5(_ value:String) -> String { Insecure.MD5.hash(data:Data(value.utf8)).map {String(format:"%02x",$0)}.joined() }
         var calendar=Calendar(identifier:.gregorian); calendar.timeZone=TimeZone.current
         let epoch=calendar.date(from:DateComponents(year:2010,month:1,day:1))!
         let stamp=Int(now.timeIntervalSince1970)-Int(epoch.timeIntervalSince1970)
         var components=URLComponents(url:url,resolvingAgainstBaseURL:false)!
+        components.host = backup ? "23.40012122.xyz" : "11.40012122.xyz"
+        components.port = 9000
         let id=components.queryItems![0].value!
         let code=String(md5("\(stamp)\(id)").dropFirst(12).prefix(4))
         components.queryItems! += [URLQueryItem(name:"timestamp",value:String(stamp)),URLQueryItem(name:"code",value:code)]
@@ -491,6 +584,8 @@ final class AudioDownloads: ObservableObject {
     }
     /// The loopback player and the cache consume the same verified HTTPS transfer.
     func begin(_ source:PublicAudioSource) async throws -> AudioTransfer? {
+        try Task.checkCancellation()
+        guard Self.allowedSource(source.audio) else { throw AudioDownloadError.invalid }
         let python=networkRoot.appendingPathComponent("engines/network/bin/python")
         guard let script=bridgeScript,FileManager.default.isExecutableFile(atPath:python.path) else { return nil }
         let file=FileManager.default.temporaryDirectory.appendingPathComponent("HymnalMusic-stream-"+UUID().uuidString)
@@ -502,19 +597,26 @@ final class AudioDownloads: ObservableObject {
         let job=HymnNetworkJob(process)
         let transfer=AudioTransfer(file:file,state:state,job:job)
         Task.detached(priority:.utility) { _ = try? job.run() }
-        return try await withTaskCancellationHandler(operation: {
-            for _ in 0..<600 {
-                try Task.checkCancellation()
-                if let snapshot=transfer.snapshot() {
-                    if snapshot.error != nil { throw AudioDownloadError.connection }
-                    if snapshot.total > 0 { return transfer }
-                    if snapshot.complete { return transfer }
+        do {
+            return try await withTaskCancellationHandler(operation: {
+                for _ in 0..<600 {
+                    try Task.checkCancellation()
+                    if let snapshot = transfer.snapshot() {
+                        if snapshot.error != nil { throw AudioDownloadError.connection }
+                        if snapshot.total > 0 || snapshot.complete { return transfer }
+                    }
+                    if job.hasFinished { throw AudioDownloadError.connection }
+                    try await Task.sleep(nanoseconds: 40_000_000)
                 }
-                if job.hasFinished { throw AudioDownloadError.connection }
-                try await Task.sleep(nanoseconds:40_000_000)
-            }
-            throw AudioDownloadError.connection
-        },onCancel:{transfer.cancel()})
+                throw AudioDownloadError.timedOut
+            }, onCancel: { transfer.cancel() })
+        } catch AudioDownloadError.connection where source.audio.host == "22.400400.icu" {
+            // No loopback URL has reached AVPlayer yet. Fall back to the system
+            // downloader once, without restarting an already playing stream.
+            transfer.cancel()
+            try Task.checkCancellation()
+            return nil
+        }
     }
     func finish(_ transfer:AudioTransfer,source:PublicAudioSource,song:Hymn,backing:Bool,cache:AudioCache) async throws -> URL {
         working=true; defer {working=false}
@@ -571,11 +673,31 @@ final class AudioDownloads: ObservableObject {
     func invalidateSource(_ song: Hymn, backing: Bool) {
         if let previous = resolved.removeValue(forKey: "\(song.bookID)-\(song.id)-\(backing)") {
             pages.removeValue(forKey: previous.source.page)
+            saveResolved()
         }
     }
 
+    private func saveResolved() {
+        guard bridgeScript != nil else { return }
+        try? FileManager.default.createDirectory(at: networkRoot, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(resolved).write(to: networkRoot.appendingPathComponent("resolved.json"), options: .atomic)
+    }
+
+    // A published song page may replace its MP3 without changing its own URL.
+    func refreshLink(_ failed: PublicAudioSource, song: Hymn, backing: Bool, metadata: HymnMetadata?,
+                     error: AudioDownloadError) async throws -> PublicAudioSource {
+        try Task.checkCancellation()
+        guard failed.audio.host == "w247.net", [.connection, .invalid, .timedOut].contains(error) else { throw error }
+        if resolved["\(song.bookID)-\(song.id)-\(backing)"]?.source.audio == failed.audio {
+            invalidateSource(song, backing: backing)
+        }
+        let updated = try await resolve(song, backing: backing, metadata: metadata)
+        guard updated.audio != failed.audio else { throw error }
+        return updated
+    }
+
     func resolve(_ song:Hymn,backing:Bool,metadata:HymnMetadata? = nil) async throws -> PublicAudioSource {
-        if let source=Self.originalSource(song,backing:backing) { return source }
+        if song.book != "小羊诗歌", let source = Self.originalSource(song, backing: backing) { return source }
         guard Self.supports(song,backing:backing) else { throw AudioDownloadError.unavailable }
         let key="\(song.bookID)-\(song.id)-\(backing)"
         let knownPage = publishedPage(song, metadata: metadata)
@@ -600,24 +722,26 @@ final class AudioDownloads: ObservableObject {
             }) else { throw AudioDownloadError.unavailable }
             return PublicAudioSource(page: page, audio: link.url)
         }
-        let result: PublicAudioSource
-        if let page = knownPage {
-            do {
-                result = try await recording(at: page)
-            } catch {
+        func officialRecording() async throws -> PublicAudioSource {
+            guard let page = knownPage else { return try await recording(at: songPage(song)) }
+            do { return try await recording(at: page) }
+            catch {
                 try Task.checkCancellation()
                 let refreshed = try await songPage(song)
                 guard refreshed != page else { throw error }
-                result = try await recording(at: refreshed)
+                return try await recording(at: refreshed)
             }
-        } else {
-            result = try await recording(at: songPage(song))
+        }
+        let result: PublicAudioSource
+        do { result = try await officialRecording() }
+        catch AudioDownloadError.unavailable {
+            // An unlisted title can still have its own explicit recording ID.
+            try Task.checkCancellation()
+            guard let source = Self.originalSource(song, backing: backing) else { throw AudioDownloadError.unavailable }
+            return source
         }
         resolved[key]=ResolvedSource(date:Date(),source:result)
-        if bridgeScript != nil {
-            try? FileManager.default.createDirectory(at:networkRoot,withIntermediateDirectories:true)
-            try? JSONEncoder().encode(resolved).write(to:networkRoot.appendingPathComponent("resolved.json"),options:.atomic)
-        }
+        saveResolved()
         return result
     }
     func fetchScore(_ song:Hymn,assets:LocalAssets,original:Bool=true) async throws {
@@ -634,11 +758,7 @@ final class AudioDownloads: ObservableObject {
                 guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0) < 20_000_000 else {throw AudioDownloadError.invalid}
                 let reader=try FileHandle(forReadingFrom:file)
                 let prefix=try reader.read(upToCount:16) ?? Data();try reader.close()
-                let type:String
-                if prefix.starts(with:[0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]) {type="png"}
-                else if prefix.starts(with:[0xff,0xd8,0xff]) {type="jpg"}
-                else if prefix.starts(with:Data("GIF8".utf8)) {type="gif"}
-                else {throw AudioDownloadError.invalid}
+                guard let type = Self.imageExtension(prefix) else { throw AudioDownloadError.invalid }
                 let typed=file.appendingPathExtension(type)
                 try FileManager.default.moveItem(at:file,to:typed)
                 defer {try? FileManager.default.removeItem(at:typed)}
@@ -661,11 +781,23 @@ final class AudioDownloads: ObservableObject {
         try data.write(to:temporary); defer {try? FileManager.default.removeItem(at:temporary)}
         try assets.importScore(temporary,song:song)
     }
-    func fetch(_ song:Hymn,backing:Bool,cache:AudioCache,metadata:HymnMetadata? = nil) async throws -> URL {
+    func fetch(_ song:Hymn,backing:Bool,cache:AudioCache,metadata:HymnMetadata? = nil,
+               afterStreamAttempt: PublicAudioSource? = nil) async throws -> URL {
         if let url = cache.url(song,backing:backing) { return url }
         working = true; status = "正在查找 \(song.name) 的官网音源…"
         defer { working = false }
-        let source = try await resolve(song,backing:backing,metadata:metadata)
+        let source: PublicAudioSource
+        if let afterStreamAttempt { source = afterStreamAttempt }
+        else { source = try await resolve(song,backing:backing,metadata:metadata) }
+        do {
+            return try await fetch(source, song: song, backing: backing, cache: cache, nativeOnly: afterStreamAttempt != nil)
+        } catch let error as AudioDownloadError {
+            let updated = try await refreshLink(source, song: song, backing: backing, metadata: metadata, error: error)
+            return try await fetch(updated, song: song, backing: backing, cache: cache)
+        }
+    }
+    private func fetch(_ source: PublicAudioSource, song: Hymn, backing: Bool, cache: AudioCache,
+                       nativeOnly: Bool = false) async throws -> URL {
         try Task.checkCancellation()
         if let cached = try cache.reuse(source, for: song, backing: backing) {
             status = "已缓存 · \(source.provider)"
@@ -673,10 +805,14 @@ final class AudioDownloads: ObservableObject {
         }
         status = "正在下载 \(song.name)…"
         let (temporary,response): (URL,URLResponse)
-        do { (temporary,response) = try await resource(source.audio,maximum:250_000_000) }
+        let maximum = source.audio.host == "w247.net" ? 250_000_000 : 60_000_000
+        do { (temporary,response) = try await resource(source.audio, maximum: maximum, nativeOnly: nativeOnly) }
+        catch is CancellationError { throw CancellationError() }
         catch let error as URLError where error.code == .cancelled { throw CancellationError() }
-        catch { throw AudioDownloadError.connection }
+        catch { throw AudioDownloadError.network(error) }
         defer { try? FileManager.default.removeItem(at:temporary) }
+        if source.audio.host == "22.400400.icu", let http = response as? HTTPURLResponse,
+           [404, 410].contains(http.statusCode) { throw AudioDownloadError.unavailable }
         guard let http = response as? HTTPURLResponse,http.statusCode == 200,
               let url=response.url,Self.allowedSource(url) else { throw AudioDownloadError.invalid }
         return try await storeFile(temporary,source:source,song:song,backing:backing,cache:cache)
@@ -697,13 +833,14 @@ final class AudioDownloads: ObservableObject {
         status = quality == .original ? "正在校验音频…" : "正在校验音频并优化体积…"
         let prepared = await candidate
         try Task.checkCancellation()
-        let (result, digest) = try await Task.detached(priority: .utility) {
+        let (result, filename) = try await Task.detached(priority: .utility) {
             let result = try prepared ?? AudioStorage.prepare(temporary, directory: work, quality: quality)
             let data = try Data(contentsOf: result, options: .mappedIfSafe)
-            return (result, SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let ext = AudioStorage.fileExtension(data.prefix(12)) ?? (result == temporary ? "mp3" : "m4a")
+            return (result, digest + "." + ext)
         }.value
         try Task.checkCancellation()
-        let filename = digest + (result == temporary ? ".mp3" : ".m4a")
         let target = cache.root.appendingPathComponent(filename)
         let exists=FileManager.default.fileExists(atPath:target.path)
         let size=try result.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0

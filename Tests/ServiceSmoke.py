@@ -109,6 +109,8 @@ class ServiceSmoke(unittest.TestCase):
         self.assertTrue(result["verified_tls"])
         self.assertEqual(result["recording_id"], 12696)
         self.assertEqual(result["url"], service.canonical_url(12696))
+        self.assertTrue(self.calls[0][0].startswith(service.DOWNLOAD_BASE + "/download/music?"))
+        self.assertEqual(result["origin"], service.DOWNLOAD_BASE)
         self.assertNotIn("timestamp", result["url"])
         self.assertIn("timestamp=", self.calls[0][0])
         self.assertTrue(all(row["verify"] for row in self.options))
@@ -149,6 +151,7 @@ class ServiceSmoke(unittest.TestCase):
         self.assertEqual(sizes, [0, 1024, 2048, 2048])
         self.assertEqual(self.calls[1][1]["headers"]["Range"], "bytes=1024-")
         self.assertEqual(self.calls[1][1]["headers"]["If-Range"], '"v1"')
+        self.assertTrue(self.calls[1][0].startswith(service.DOWNLOAD_BASE + "/"))
         self.assertEqual((self.root / "audio").read_bytes(), payload)
 
     def test_stream_replay_checks_every_prefix_byte_and_limits_retries(self):
@@ -157,9 +160,11 @@ class ServiceSmoke(unittest.TestCase):
         self.responses = [start, Response(payload)]
         retries = []
         with patch.object(service.time, "sleep"):
-            self.fetch(progress=lambda *_: None, on_retry=retries.append)
+            result = self.fetch(progress=lambda *_: None, on_retry=retries.append)
             self.assertEqual((self.root / "audio").read_bytes(), payload)
             self.assertNotIn("Range", self.calls[1][1]["headers"])
+            self.assertEqual(result["origin"], service.BACKUP_BASE)
+            self.assertTrue(self.calls[1][0].startswith(service.BACKUP_BASE + "/download/music?id=12696&"))
             (self.root / "audio").unlink()
             self.responses = [start, Response(payload[:1023] + b"Z" + payload[1024:])]
             with self.assertRaisesRegex(ValueError, "prefix changed"):
@@ -183,18 +188,132 @@ class ServiceSmoke(unittest.TestCase):
                 self.fetch(progress=lambda *_: None, on_retry=lambda _: None)
             self.assertFalse((self.root / "audio").exists())
 
-    def test_backup_route_preserves_recording_id(self):
-        backup = "https://31.hxoihyia.xyz:9013/api"
+    def test_backup_route_works_without_catalog_and_preserves_recording_id(self):
         self.responses = [Response(status=503), Response()]
-        with patch.object(service, "discover", return_value=[backup]): result = self.fetch()
-        self.assertEqual(result["origin"], backup)
+        with patch.object(service, "discover") as discover:
+            result = self.fetch()
+            discover.assert_not_called()
+        self.assertEqual(result["origin"], service.BACKUP_BASE)
         self.assertEqual(result["url"], service.canonical_url(12696))
         self.assertTrue(all("id=12696&" in row[0] for row in self.calls))
 
+    def test_next_song_uses_recent_success_without_polling_or_affecting_scores(self):
+        image = Response(b"\x89PNG\r\n\x1a\n" + b"x" * 2040, content_type="image/png")
+        self.responses = [Response(status=503), Response(), Response(), image, Response()]
+        with patch.object(service, "discover") as discover:
+            with patch.object(service.time, "time", return_value=1_800_000_000):
+                self.fetch()
+            with patch.object(service.time, "time", return_value=1_800_000_060):
+                next_song = network.fetch(service.canonical_url(51691), self.root / "next", self.root, 1_000_000)
+                score = network.fetch(service.image_url(29711), self.root / "score", self.root, 1_000_000)
+            with patch.object(service.time, "time", return_value=1_800_000_901):
+                expired = self.fetch()
+            discover.assert_not_called()
+        self.assertEqual(next_song["origin"], service.BACKUP_BASE)
+        self.assertIn("/download/music?id=51691&", self.calls[2][0])
+        self.assertEqual(score["origin"], service.DOWNLOAD_BASE)
+        self.assertEqual(expired["origin"], service.DOWNLOAD_BASE)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_interrupted_stream_refreshes_routes_and_remembers_verified_recovery(self):
+        replacement = "https://31.40012122.xyz:9000/api"
+        payload = self.responses[0].body
+        self.responses = [Response(payload[:1024], length=len(payload)), Response(status=503),
+                          Response(payload), Response()]
+        retries = []
+        with patch.object(service, "discover", return_value=[service.DOWNLOAD_BASE, replacement]) as discover, \
+                patch.object(service.time, "sleep"):
+            result = self.fetch(progress=lambda *_: None, on_retry=retries.append)
+            self.assertEqual(result["origin"], replacement)
+            self.assertEqual((self.root / "audio").read_bytes(), payload)
+            self.assertEqual(self.fetch()["origin"], replacement)
+            discover.assert_called_once()
+            self.assertTrue(discover.call_args.kwargs["refresh"])
+        self.assertEqual(retries, [1, 2])
+        self.assertEqual(len(self.calls), 4)
+
+    def test_bad_route_hints_and_cache_write_errors_do_not_block_playback(self):
+        path = self.root / "hymn-route-music.json"
+        service.write_json(path, dict(saved=service.time.time(), source=service.HOSTS_URL,
+                                      origin="https://other.example/api"))
+        self.responses = [Response(status=503), Response()]
+        with patch.object(service, "write_json", side_effect=OSError("read only")):
+            result = self.fetch()
+        self.assertTrue(self.calls[0][0].startswith(service.DOWNLOAD_BASE + "/"))
+        self.assertEqual(result["origin"], service.BACKUP_BASE)
+        self.assertEqual((self.root / "audio").read_bytes(), Response().body)
+
+    def test_failed_recovery_does_not_promote_or_repeatedly_refresh_routes(self):
+        alternatives = [f"https://{n}.40012122.xyz:9000/api" for n in (31, 31, 32, 33)]
+        self.responses = [Response(status=503)] * 4
+        with patch.object(service, "discover", return_value=alternatives) as discover:
+            with self.assertRaisesRegex(ValueError, "routes unavailable"):
+                self.fetch()
+            discover.assert_called_once()
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len({url.split("/download/")[0] for url, _ in self.calls}), 4)
+        self.assertFalse((self.root / "hymn-route-music.json").exists())
+
+    def test_failed_static_routes_refresh_even_a_recent_catalog(self):
+        self.routes.stop()
+        service.write_json(self.root / "hymn-hosts.json", dict(
+            saved=service.time.time(), source=service.HOSTS_URL,
+            downloadHosts=[{"url": service.DOWNLOAD_BASE, "type": 1}]))
+        replacement = "https://31.40012122.xyz:9000/api"
+        hosts = [{"url": route, "type": 1} for route in
+                 (service.DOWNLOAD_BASE, service.BACKUP_BASE, replacement)]
+        catalog = Response(json.dumps(dict(code=200, result=dict(downloadHosts=hosts))).encode())
+        self.responses = [Response(status=503), Response(status=503), catalog, Response()]
+        result = self.fetch()
+        self.assertEqual(result["origin"], replacement)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.calls[2][0], service.HOSTS_URL)
+        self.assertIn("/download/music?id=12696&", self.calls[3][0])
+        self.assertTrue(all(row["verify"] for row in self.options))
+
+    def test_mislabeled_error_does_not_start_the_player(self):
+        self.responses = [Response(b"<html>offline</html>" * 100), Response()]
+        updates = []
+        with patch.object(service, "discover", return_value=[service.BACKUP_BASE]):
+            result = self.fetch(progress=lambda _, n, total, done: updates.append((n, total, done)),
+                                on_retry=lambda _: None)
+        self.assertEqual(result["origin"], service.BACKUP_BASE)
+        self.assertEqual(updates, [(0, 2048, False), (2048, 2048, False), (2048, 2048, True)])
+
+    def test_mislabeled_aac_uses_mp4_stream_even_with_split_header(self):
+        payload = bytes.fromhex("00000018667479706d7034320000000069736f6d6d703432") + bytes(2048)
+        response = Response(payload, content_type="audio/mpeg")
+        response.iter_content = lambda _: iter([payload[:5], payload[5:]])
+        self.responses = [response]
+        stream = network.ProgressiveAudio(self.root / "state.json")
+        try:
+            self.fetch(progress=stream.update, rename_lock=stream.condition, on_retry=stream.retry)
+            self.assertTrue(stream.url.endswith("/audio.m4a"))
+            self.assertEqual(stream.content_type, "audio/mp4")
+            self.assertEqual((self.root / "audio").read_bytes(), payload)
+        finally:
+            stream.close()
+        self.assertIsNone(service.audio_extension(b"xxxxftypmp42"))
+        self.assertIsNone(service.audio_extension(payload[:8] + b"heic"))
+
     def test_control_routes_reject_http_and_unrelated_hosts(self):
-        self.assertTrue(service.allowed_base("https://11.hxoihyia.xyz:9013/api"))
-        for host in ["http://11.hxoihyia.xyz:9013/api", "https://127.0.0.1:9013/api", "https://11.hxoihyia.xyz.evil.example:9013/api", "https://31.hxoihyia.xyz:9013/other", "https://31.hxoihyia.xyz:9013/api?token=x"]:
+        self.assertTrue(service.allowed_base(service.DOWNLOAD_BASE))
+        for host in ["http://11.40012122.xyz:9000/api", "https://127.0.0.1:9000/api",
+                     "https://11.40012122.xyz.evil.example:9000/api", "https://31.40012122.xyz:9000/other",
+                     "https://31.40012122.xyz:9000/api?token=x", "https://11.hxoihyia.xyz:9013/api"]:
             self.assertFalse(service.allowed_base(host))
+
+    def test_discovery_replaces_old_cache_and_filters_by_media_type(self):
+        self.routes.stop()
+        service.write_json(self.root / "hymn-hosts.json", dict(
+            saved=service.time.time(), hosts=["https://11.hxoihyia.xyz:9013/api"],
+            source=service.CONTROL_BASE + "/hosts?ver=3"))
+        rows = [{"url": service.DOWNLOAD_BASE, "type": 1}, {"url": service.BACKUP_BASE, "type": 2},
+                {"url": "https://other.example/api", "type": 3}]
+        self.responses = [Response(json.dumps(dict(code=200, result=dict(downloadHosts=rows))).encode())]
+        self.assertEqual(service.discover(self.root), [service.DOWNLOAD_BASE])
+        self.assertEqual(service.discover(self.root, kind="image"), [service.BACKUP_BASE])
+        self.assertEqual([url for url, _ in self.calls], [service.HOSTS_URL])
 
     def test_batch_maps_exact_ids_and_missing_backing(self):
         songs = [dict(id=1, book="赞美之泉", title="同名", vocal_id=12696, backing_id=0),

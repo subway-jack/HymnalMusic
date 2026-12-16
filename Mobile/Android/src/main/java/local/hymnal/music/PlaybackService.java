@@ -8,6 +8,9 @@ import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.net.ConnectivityManager;
 import android.os.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.function.Consumer;
 import org.json.*;
 
@@ -33,6 +36,8 @@ public final class PlaybackService extends Service {
     private final Runnable retry = this::prepare;
     private JSONArray queue = new JSONArray();
     private JSONArray ids = new JSONArray();
+    private final ArrayList<JSONObject> reserve = new ArrayList<>();
+    private int reserveIndex;
     private Consumer<String> observer;
 
     public final class LocalBinder extends Binder {
@@ -73,6 +78,7 @@ public final class PlaybackService extends Service {
             reason = "";
             failures = 0;
             queue = new JSONArray(intent.getStringExtra("items"));
+            setReserve(new JSONArray(intent.getStringExtra("reserve")));
             ids = new JSONArray();
             for (int i = 0; i < queue.length(); i++) ids.put(queue.getJSONObject(i).getInt("id"));
             index = 0;
@@ -85,8 +91,21 @@ public final class PlaybackService extends Service {
 
     private JSONObject track() { return queue.optJSONObject(index); }
 
-    void append(String token, int last, JSONArray items) throws JSONException {
+    private void setReserve(JSONArray items) throws JSONException {
+        reserve.clear();
+        reserveIndex = 0;
+        if (items == null) return;
+        for (int i = 0; i < items.length(); i++) reserve.add(items.getJSONObject(i));
+    }
+
+    void append(String token, int last, JSONArray items, JSONArray background) throws JSONException {
         if (station.isEmpty() || !station.equals(token) || ids.optInt(ids.length()-1) != last) return;
+        setReserve(background);
+        appendTracks(items);
+        report();
+    }
+
+    private void appendTracks(JSONArray items) throws JSONException {
         while (index > 8) {
             queue.remove(0);
             ids.remove(0);
@@ -97,11 +116,28 @@ public final class PlaybackService extends Service {
             queue.put(item);
             ids.put(item.getInt("id"));
         }
-        report();
+    }
+
+    // PlaybackService can keep running after the Activity has been destroyed.
+    private void extendInBackground() throws JSONException {
+        if (reserve.isEmpty()) return;
+        if (reserveIndex == reserve.size()) {
+            Collections.shuffle(reserve);
+            reserveIndex = 0;
+        }
+        HashSet<String> recent = new HashSet<>();
+        for (int i = Math.max(0, index - 8); i <= index; i++) recent.add(queue.getJSONObject(i).getString("src"));
+        JSONArray next = new JSONArray();
+        while (reserveIndex < reserve.size() && next.length() < 12) {
+            JSONObject item = reserve.get(reserveIndex++);
+            if (!recent.contains(item.getString("src"))) next.put(item);
+        }
+        if (next.length() > 0) appendTracks(next);
     }
 
     void endRadio() {
         station = "";
+        reserve.clear();
         report();
     }
 
@@ -134,7 +170,7 @@ public final class PlaybackService extends Service {
         JSONObject next = queue.optJSONObject((index + 1) % queue.length());
         try {
             upcomingSource = next.getString("src");
-            MediaSource media = new MediaSource(upcomingSource, false);
+            MediaSource media = new MediaSource(upcomingSource, false, false);
             upcoming = new MediaPlayer();
             upcoming.setAudioAttributes(attributes);
             upcoming.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
@@ -186,26 +222,32 @@ public final class PlaybackService extends Service {
             });
             player.setOnErrorListener((item, what, more) -> {
                 if (player != item) return true;
-                if (wanted && !retried && (more == MediaPlayer.MEDIA_ERROR_IO || more == MediaPlayer.MEDIA_ERROR_TIMED_OUT)) {
-                    retried = true;
-                    releasePlayer();
-                    update();
-                    handler.postDelayed(retry, 900);
-                } else fail();
+                retryOrFail();
                 return true;
             });
             if (reuse) {
                 if (ready) listener.onPrepared(player);
                 return;
             }
-            MediaSource media = new MediaSource(track().getString("src"), false);
+            MediaSource media = new MediaSource(track().getString("src"), false, retried);
             player.setAudioAttributes(attributes);
             player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
             player.setDataSource(this, Uri.parse(media.url), media.headers);
             player.prepareAsync();
         } catch (Exception e) {
-            fail();
+            retryOrFail();
         }
+    }
+
+    private void retryOrFail() {
+        if (!wanted || retried) {
+            fail();
+            return;
+        }
+        retried = true;
+        releasePlayer();
+        update();
+        handler.postDelayed(retry, 900);
     }
 
     private void releasePlayer() {
@@ -259,6 +301,10 @@ public final class PlaybackService extends Service {
     private void advance(int delta, String cause) {
         if (queue.length() == 0) return;
         if (!station.isEmpty() && index == 0 && delta < 0) return;
+        if (!station.isEmpty() && index + delta == queue.length()) {
+            try { extendInBackground(); }
+            catch (JSONException invalid) { reserve.clear(); }
+        }
         reason = cause;
         index = Math.floorMod(index + delta, queue.length());
         load();
@@ -297,7 +343,7 @@ public final class PlaybackService extends Service {
                 .put("loading", !prepared && !failed).put("error", failed)
                 .put("position", resumePosition / 1000.0)
                 .put("duration", prepared ? Math.max(0, player.getDuration()) / 1000.0 : 0);
-            if (includeQueue) event.put("queue", ids);
+            if (includeQueue) event.put("queue", ids).put("fromReserve", !station.isEmpty() && reserveIndex > 0);
             observer.accept(event.toString());
             reason = "";
         } catch (JSONException ignored) { }

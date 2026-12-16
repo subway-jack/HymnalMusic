@@ -27,7 +27,7 @@ internal class Media
             return BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(value))).Replace("-", "").ToLowerInvariant();
     }
 
-    private static HttpRequestMessage Request(int id, bool score)
+    private static HttpRequestMessage Request(int id, bool score, bool backup)
     {
         var now = DateTimeOffset.Now;
         var epoch = new DateTimeOffset(new DateTime(2010, 1, 1, 0, 0, 0, DateTimeKind.Local));
@@ -35,7 +35,8 @@ internal class Media
         string millis = now.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
         string code = Digest(stamp + id).Substring(12, 4);
         string kind = score ? "image" : "music";
-        string url = "https://22.400400.icu:9003/api/download/" + kind;
+        string host = backup ? "23.40012122.xyz" : "11.40012122.xyz";
+        string url = "https://" + host + ":9000/api/download/" + kind;
         var request = new HttpRequestMessage(HttpMethod.Get, url + "?id=" + id + "&timestamp=" + stamp + "&code=" + code);
         request.Headers.Add("appid", "hymn");
         request.Headers.Add("timestamp", millis);
@@ -43,11 +44,27 @@ internal class Media
         return request;
     }
 
-    private static async Task Download(int id, bool score, Stream output, CancellationToken cancel)
+    private static async Task<string> Download(int id, bool score, Stream output, CancellationToken cancel)
+    {
+        try
+        {
+            return await DownloadFromHost(id, score, output, cancel, false);
+        }
+        catch (Exception e) when (!cancel.IsCancellationRequested &&
+            (e is HttpRequestException || e is IOException || e is InvalidDataException || e is OperationCanceledException))
+        {
+            cancel.ThrowIfCancellationRequested();
+            output.SetLength(0);
+            output.Position = 0;
+            return await DownloadFromHost(id, score, output, cancel, true);
+        }
+    }
+
+    private static async Task<string> DownloadFromHost(int id, bool score, Stream output, CancellationToken cancel, bool backup)
     {
         int limit = score ? 10000000 : 60000000;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel))
-        using (var request = Request(id, score))
+        using (var request = Request(id, score, backup))
         {
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
             using (var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token))
@@ -71,11 +88,24 @@ internal class Media
             }
         }
         output.Position = 0;
-        int a = output.ReadByte(), b = output.ReadByte(), c = output.ReadByte();
-        bool valid = score
-            ? (a == 0x89 && b == 'P' && c == 'N' && output.ReadByte() == 'G') || (a == 255 && b == 216 && c == 255)
-            : (a == 'I' && b == 'D' && c == '3') || (a == 255 && (b & 224) == 224);
-        if (!valid) throw new InvalidDataException();
+        int a = output.ReadByte(), b = output.ReadByte(), c = output.ReadByte(), d = output.ReadByte();
+        if (score)
+        {
+            if ((a == 0x89 && b == 'P' && c == 'N' && d == 'G') || (a == 255 && b == 216 && c == 255)
+                || (a == 'G' && b == 'I' && c == 'F' && d == '8')) return "";
+            throw new InvalidDataException();
+        }
+        if ((a == 'I' && b == 'D' && c == '3') || (a == 255 && (b & 224) == 224)) return ".mp3";
+        int boxSize = (a << 24) | (b << 16) | (c << 8) | d;
+        using (var reader = new BinaryReader(output, Encoding.ASCII, true))
+        {
+            if (boxSize >= 16 && boxSize <= 4096 && Encoding.ASCII.GetString(reader.ReadBytes(4)) == "ftyp")
+            {
+                string brand = Encoding.ASCII.GetString(reader.ReadBytes(4));
+                if (brand == "M4A " || brand == "mp42" || brand == "mp41" || brand == "isom") return ".m4a";
+            }
+        }
+        throw new InvalidDataException();
     }
 
     internal async Task<string> Fetch(int id, bool score, CancellationToken cancel, bool refresh = false)
@@ -90,37 +120,30 @@ internal class Media
             }
         }
 
-        string name = id.ToString(CultureInfo.InvariantCulture) + ".mp3";
-        string target = Path.Combine(folder.FullName, name);
-        if (!refresh && File.Exists(target))
+        string stem = id.ToString(CultureInfo.InvariantCulture);
+        var recordings = new[] { stem + ".mp3", stem + ".m4a" };
+        string existing = recordings.FirstOrDefault(item => File.Exists(Path.Combine(folder.FullName, item)));
+        if (!refresh && existing != null)
         {
-            File.SetLastWriteTimeUtc(target, DateTime.UtcNow);
-            return name;
+            File.SetLastWriteTimeUtc(Path.Combine(folder.FullName, existing), DateTime.UtcNow);
+            return existing;
         }
+        string name, target;
         string partial = Path.Combine(folder.FullName, Guid.NewGuid() + ".part");
         try
         {
-            for (int attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    using (var file = File.Create(partial))
-                        await Download(id, false, file, cancel);
-                    break;
-                }
-                catch (Exception e) when (attempt == 0 && !cancel.IsCancellationRequested &&
-                    (e is HttpRequestException || e is IOException || e is OperationCanceledException))
-                {
-                    await Task.Delay(900, cancel);
-                }
-            }
+            using (var file = File.Create(partial))
+                name = stem + await Download(id, false, file, cancel);
             cancel.ThrowIfCancellationRequested();
+            target = Path.Combine(folder.FullName, name);
             if (refresh && File.Exists(target)) File.Replace(partial, target, null);
             else File.Move(partial, target);
+            if (existing != null && existing != name) TryDelete(new FileInfo(Path.Combine(folder.FullName, existing)));
         }
         finally { TryDelete(new FileInfo(partial)); }
         long remaining = 100000000 - new FileInfo(target).Length;
-        foreach (var file in folder.GetFiles("*.mp3").Where(f => f.Name != name).OrderByDescending(f => f.LastWriteTimeUtc))
+        var others = folder.EnumerateFiles().Where(f => f.Name != name && (f.Extension == ".mp3" || f.Extension == ".m4a"));
+        foreach (var file in others.OrderByDescending(f => f.LastWriteTimeUtc))
         {
             if (file.Length <= remaining) remaining -= file.Length;
             else TryDelete(file);

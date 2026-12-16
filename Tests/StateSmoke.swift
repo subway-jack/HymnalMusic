@@ -60,9 +60,46 @@ enum StateSmoke {
         print("PASS: score and recording selections are independent; browsing never launches recognition")
         precondition(store.history.isEmpty)
         checkListeningProgress()
+        await checkDiscoveryRotation(store.database!)
         try await checkRecommendations(store, stateDirectory: temporary, library: library, localSong: song)
         try await checkRadio(store, directory: temporary, library: library, recording: song, score: other)
         store.alignment.cancel()
+    }
+
+    static func checkDiscoveryRotation(_ database: HymnDatabase) async {
+        let scene = ListeningScene(id: "psalms", name: "诗篇", symbol: "book", terms: ["诗篇第"])
+        let matches = database.discoveryIDs(terms: scene.terms)
+        let book = matches.max { $0.value.count < $1.value.count }!
+        let hidden = Set(matches.filter { $0.key != book.key }.values.flatMap { $0 })
+        let engine = SongRecommender(database: database, books: [])
+        var preferences = ListeningPreferences(hidden: hidden)
+        let first = await engine.page(preferences: preferences, downloads: [], scene: scene)
+        preferences.recommended = first.map(\.id)
+        let second = await engine.page(preferences: preferences, downloads: [], scene: scene)
+        let songs = (first + second).map(\.song)
+        precondition(first.count == 12 && second.count == 12 && songs.allSatisfy { $0.bookID == book.key })
+        precondition(Set(songs.map { AudioDownloads.normalized($0.versionTitle.base) }).count == 24)
+        precondition(Set(songs.map(\.vocalID)).count == 24)
+        preferences.recommended = second.map(\.id) + preferences.recommended
+        let third = await engine.page(preferences: preferences, downloads: [], scene: scene)
+        precondition(Set((songs + third.map(\.song)).map(\.vocalID)).count == 36)
+        preferences.recommended = []
+        let excluding = await engine.page(preferences: preferences, downloads: [], scene: scene, avoiding: first.map(\.song))
+        precondition(Set(excluding.map(\.id)).isDisjoint(with: first.map(\.id)))
+        let reset = await engine.page(preferences: preferences, downloads: [], scene: scene)
+        precondition(reset.map(\.id) == first.map(\.id))
+        preferences.recommended = book.value
+        let rotated = await engine.page(preferences: preferences, downloads: [], scene: scene, avoiding: first.map(\.song))
+        let queued = Set(first.map { $0.song.vocalID })
+        precondition(rotated.count == 12 && rotated.allSatisfy {
+            $0.song.bookID == book.key && !queued.contains($0.song.vocalID)
+        })
+        print("PASS: one remaining discovery book fills fresh pages and rotates after exhaustion")
+
+        let aliases = ListeningScene(id: "aliases", name: "荣耀", symbol: "book", terms: ["荣耀都归他", "荣耀都归祂"])
+        let linked = await engine.page(preferences: ListeningPreferences(), downloads: [], scene: aliases)
+        precondition(linked.filter { $0.song.vocalID == 13148 }.count == 1)
+        print("PASS: the same catalog recording in two books with different titles occupies one slot")
     }
 
     @MainActor
@@ -141,22 +178,15 @@ enum StateSmoke {
         player.volume = 0
         store.automaticDownloads = true
         try await waitFor { !store.preparingMix }
-        let titles = Set(store.recommendations.map { AudioDownloads.normalized($0.song.name) })
-        precondition(titles.count == 12)
+        let titlesBeforeRefresh = Set(store.recommendations.map { AudioDownloads.normalized($0.song.versionTitle.base) })
+        precondition(titlesBeforeRefresh.count == 12)
         store.refreshRecommendations(replace: true)
         try await waitFor { !store.preparingMix }
         precondition(store.recommendations.count == 12)
-        precondition(titles.isDisjoint(with: store.recommendations.map { AudioDownloads.normalized($0.song.name) }))
+        precondition(titlesBeforeRefresh.isDisjoint(with: store.recommendations.map { AudioDownloads.normalized($0.song.versionTitle.base) }))
         store.toggleFavorite(localSong)
         try await waitFor { !store.preparingMix }
         precondition(store.recommendations.first?.id == localSong.id)
-        let hidden = store.recommendations[1].song
-        store.toggleRecommendation(hidden)
-        try await waitFor { !store.preparingMix }
-        precondition(!store.recommendations.contains { $0.id == hidden.id })
-        precondition(!player.downloading && store.history.isEmpty)
-        print("PASS: refreshing finds new titles, favorites influence ranking and hidden tracks stay out")
-
         let recommended = store.recommendations.map(\.song)
         precondition(store.canQuickPlay && recommended.contains { database.audioURL($0) != nil })
         store.playQuickMix()
@@ -164,24 +194,48 @@ enum StateSmoke {
         let opener = player.song!
         precondition(database.audioURL(opener) != nil && !player.downloading)
         precondition(player.queue == [opener] + recommended.filter { $0.id != opener.id })
+        store.endRadio()
         player.stop()
+
+        let hidden = store.recommendations[1].song
+        store.toggleRecommendation(hidden)
+        try await waitFor { !store.preparingMix }
+        precondition(!store.recommendations.contains { $0.id == hidden.id })
+        precondition(!player.downloading && store.history.isEmpty)
+        print("PASS: refreshing finds new titles, favorites influence ranking and hidden tracks stay out")
 
         store.automaticDownloads = false
         try await waitFor { store.canQuickPlay }
-        store.playQuickMix()
-        try await waitFor { player.elapsed > 0.2 }
-        let previous = player.song!
-        store.playQuickMix()
-        try await waitFor { player.elapsed > 0.2 }
-        precondition(player.song?.id != previous.id && player.localQueue && !player.downloading)
+        var openers = Set<Int>()
+        for _ in 0..<4 {
+            store.playQuickMix()
+            try await waitFor { player.elapsed > 0.2 }
+            precondition(openers.insert(player.song!.id).inserted && player.localQueue && !player.downloading)
+        }
         precondition(player.queue.allSatisfy { database.audioURL($0) != nil && $0.id != hidden.id })
         let next = player.queue[1]
         player.skip(1)
         try await waitFor { player.elapsed > 0.2 }
         precondition(player.song == next && store.history.isEmpty)
+        let initialBatch = Set(player.radioExclusions.map(\.id))
+        for _ in 0..<7 { player.skip(1, manual: false) }
+        try await waitFor { player.queue.count > 4 }
+        precondition(player.localQueue && player.queue.allSatisfy { database.audioURL($0) != nil })
+        precondition(player.queue.dropFirst(4).allSatisfy { !initialBatch.contains($0.id) })
+        store.endRadio()
+        player.stop()
+        // Press next before the single remaining track's refill has run.
+        let last = store.recommendations.count - 1
+        store.playRecommendations(at: last)
+        let selected = store.recommendations[last].song
+        precondition(player.song == selected && player.queue.count == 1)
+        player.skip(1, manual: false)
+        try await waitFor { player.song != selected && player.elapsed > 0.1 }
+        precondition(player.radioTitle != nil && player.failure == nil && player.localQueue)
+        store.endRadio()
         player.stop()
         store.automaticDownloads = true
-        print("PASS: quick play starts with local audio, picks a different opener and continues through an offline queue")
+        print("PASS: quick play rotates openers and skipping the final row waits for a fresh local queue")
 
         let first = database.songs(ids: [37772]).first!
         let second = database.songs(ids: [29378]).first!
@@ -202,8 +256,16 @@ enum StateSmoke {
         store.localMixOnly = true
         try await waitFor { !store.preparingMix }
         let local = store.recommendations.map(\.song)
-        precondition(local.first?.id == localSong.id && local.allSatisfy { database.audioURL($0) != nil })
-        store.playSongs(local, localOnly: store.mixIsLocal)
+        precondition(!local.isEmpty && local.allSatisfy { database.audioURL($0) != nil })
+        let small = Array(local.prefix(3))
+        let engine = SongRecommender(database: database, books: [])
+        let fallback = await engine.mix(preferences: ListeningPreferences(localOnly: true, recommended: small.map(\.id)),
+                                        downloads: small)
+        precondition(fallback.map(\.id) == small.reversed().map(\.id))
+        let exhausted = ListeningPreferences(hidden: [small[0].id], localOnly: true, skipped: small.map(\.id))
+        let continued = await engine.page(preferences: exhausted, downloads: small, avoiding: [small[1]], recentQueue: small)
+        precondition(continued.map(\.id) == [small[2].id])
+        store.playSongs([localSong] + local.filter { $0 != localSong }, localOnly: store.mixIsLocal)
         try await waitFor { player.elapsed > 0.5 }
         let before = player.elapsed
         store.showQueue = false
@@ -242,6 +304,55 @@ enum StateSmoke {
         precondition(restored.hiddenIDs.isEmpty)
         restored.player.stop()
         print("PASS: listening history and feedback survive relaunch, library switching and restoring hidden songs")
+        restored.localMixOnly = false
+        var titles = Set<String>()
+        var recordings = Set<Int>()
+        for batch in 0..<12 {
+            if batch > 0 { restored.refreshRecommendations(replace: batch % 2 == 1) }
+            try await waitFor { !restored.preparingMix }
+            precondition(restored.recommendations.count == 12)
+            for pick in restored.recommendations {
+                let song = pick.song
+                precondition(titles.insert(AudioDownloads.normalized(song.versionTitle.base)).inserted)
+                if song.vocalID > 0 {
+                    precondition(recordings.insert(song.vocalID).inserted)
+                }
+            }
+        }
+        var scrolled = restored.recommendations
+        for _ in 0..<24 {
+            let count = restored.recommendationCount
+            restored.extendRecommendations(after: count)
+            restored.extendRecommendations(after: count)
+            try await waitFor { !restored.extendingMix }
+            precondition(restored.recommendationCount == count + 12)
+            precondition(restored.recommendations.count <= 240)
+            for pick in restored.recommendations.suffix(12) {
+                precondition(titles.insert(AudioDownloads.normalized(pick.song.versionTitle.base)).inserted)
+                scrolled.append(pick)
+            }
+        }
+        for (position, expected) in scrolled.enumerated().reversed() {
+            let actual = restored.recommendation(at: position)
+            precondition(actual?.song == expected.song && actual?.reason == expected.reason)
+        }
+        precondition(restored.recommendation(at: scrolled.count) == nil)
+        restored.extendRecommendations(after: restored.recommendations.count)
+        precondition(!restored.extendingMix)
+        restored.flushPendingSave()
+        let file = try Data(contentsOf: stateDirectory.appendingPathComponent("library.json"))
+        let saved = try JSONSerialization.jsonObject(with: file) as! [String: Any]
+        let listening = saved["listeningByLibrary"] as! [String: [String: Any]]
+        let ids = listening[library.standardizedFileURL.path]?["recommendedIDs"] as! [Int]
+        precondition(ids.prefix(12).elementsEqual(scrolled.suffix(12).reversed().map(\.id)))
+        let reopened = LibraryStore(stateDirectory: stateDirectory, libraryRoot: library)
+        try await waitFor { reopened.database != nil && !reopened.preparingMix }
+        precondition(reopened.history == [localSong] && reopened.recommendations.count == 12)
+        precondition(reopened.recommendations.allSatisfy {
+            !titles.contains(AudioDownloads.normalized($0.song.versionTitle.base))
+        })
+        reopened.player.stop()
+        print("PASS: 432 picks across refreshes and scrolling preserve scrollback, avoid repeats and survive relaunch")
     }
 
     @MainActor

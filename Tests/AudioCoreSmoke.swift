@@ -84,7 +84,15 @@ enum AudioCoreSmoke {
         try cache.makeRoom(for:50)
         precondition(cache.usedBytes == 200 && cache.songIDs.sorted()==[3,4])
         let pin=Hymn(id:3,bookID:1,book:"Test",name:"Test",number:1,variant:"",category:"",vocalID:0,backingID:0)
+        cache.touch(pin, backing: false)
+        let lastUse = cache.track(pin)?.lastAccess
+        precondition((lastUse ?? .distantPast) > Date(timeIntervalSince1970: 3))
+        cache.flushAccessTimes()
+        precondition(AudioCache(root: cache.root).track(pin)?.lastAccess == lastUse)
+        cache.touch(pin, backing: false)
         try cache.pin(pin,backing:false,keep:true)
+        cache.flushAccessTimes()
+        precondition(AudioCache(root: cache.root).track(pin)?.keepOffline == true)
         let protected = cache.cleanupPreview(to: 100)
         precondition(protected.count == 0 && protected.remainingBytes == 200)
         do {try cache.makeRoom(for:100); fatalError("protected files were evicted")}

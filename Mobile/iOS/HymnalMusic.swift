@@ -46,6 +46,7 @@ private struct Command: Decodable {
     let id, delta: Int?
     let seconds: Double?
     let items: [Track]?
+    let reserve: [Track]?
     let station: String?
     let last: Int?
 }
@@ -57,6 +58,8 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     weak var browser: WKWebView?
     private let player = AVPlayer()
     private var queue: [Track] = []
+    private var reserve: [Track] = []
+    private var reserveIndex = 0
     private var station = ""
     private var reason = ""
     private var failures = 0
@@ -161,6 +164,8 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
             failures = 0
             reason = ""
             queue = tracks
+            reserve = event.reserve ?? []
+            reserveIndex = 0
             index = 0
             load()
         case "append":
@@ -170,9 +175,12 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
             queue.removeFirst(drop)
             index -= drop
             queue.append(contentsOf: tracks.prefix(40 - queue.count))
+            reserve = event.reserve ?? []
+            reserveIndex = 0
             report()
         case "endRadio":
             station = ""
+            reserve = []
             report()
         case "jump":
             guard !station.isEmpty, station == event.station, let id = event.id,
@@ -289,9 +297,34 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     private func step(_ delta: Int, cause: String? = nil) {
         guard !queue.isEmpty else { return }
         if !station.isEmpty && index == 0 && delta < 0 { return }
+        if !station.isEmpty && index + delta == queue.count {
+            extendInBackground()
+        }
         reason = cause ?? (delta > 0 ? "skip" : "previous")
         index = (index + delta + queue.count) % queue.count
         load()
+    }
+
+    // If WebKit is suspended, the audio session still owns a supply of
+    // scene-matched IDs. Keep the same back stack as a normal WebView append.
+    private func extendInBackground() {
+        guard !reserve.isEmpty else { return }
+        if reserveIndex == reserve.count {
+            reserve.shuffle()
+            reserveIndex = 0
+        }
+        let recent = Set(queue.suffix(9).map(\.src))
+        var next: [Track] = []
+        while reserveIndex < reserve.count && next.count < 12 {
+            let track = reserve[reserveIndex]
+            reserveIndex += 1
+            if !recent.contains(track.src) { next.append(track) }
+        }
+        guard !next.isEmpty else { return }
+        let drop = max(0, index - 8)
+        queue.removeFirst(drop)
+        index -= drop
+        queue.append(contentsOf: next)
     }
 
     private func seek(_ seconds: Double) {
@@ -346,7 +379,10 @@ final class MusicController: NSObject, WKScriptMessageHandler, WKNavigationDeleg
             "station": station, "index": index, "reason": reason,
             "playing": wanted, "loading": loading, "error": failed
         ]
-        if !progressOnly { event["queue"] = queue.map(\.id) }
+        if !progressOnly {
+            event["queue"] = queue.map(\.id)
+            event["fromReserve"] = reserveIndex > 0 && !station.isEmpty
+        }
         send(event)
         reason = ""
         // The lock screen advances elapsed time from the playback rate between state changes.

@@ -33,7 +33,11 @@ struct HymnalMusicApp: App {
     var body: some Scene {
         WindowGroup("诗歌本 · Music") {
             RootView(player:store.player).environmentObject(store).environmentObject(updates)
-                .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in store.alignment.cancel(); store.player.stop() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    store.alignment.cancel()
+                    store.player.stop()
+                    store.flushPendingSave()
+                }
         }
         .defaultSize(width:1280,height:900)
         .windowStyle(.hiddenTitleBar)
